@@ -358,7 +358,7 @@ def model_line_number(value, fallback: int) -> int:
         return fallback
     try:
         number = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
     return number if number >= 1 else fallback
 
