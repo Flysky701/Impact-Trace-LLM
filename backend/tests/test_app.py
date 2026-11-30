@@ -112,7 +112,9 @@ def test_bootstrap_is_idempotent_and_config(tmp_path, monkeypatch):
     actual = Settings.from_env()
     assert actual.repository_roots == (tmp_path,)
     assert actual.secure_cookies
-    assert ROOT.name == "Impact-Trace-LLM"
+    # The checkout directory may be named anything; only require the project layout.
+    assert (ROOT / "backend" / "app" / "main.py").is_file()
+    assert (ROOT / "frontend" / "package.json").is_file()
 
 
 def test_static_frontend(tmp_path):

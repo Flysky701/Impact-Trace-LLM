@@ -9,6 +9,7 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     include: ['tests/**/*.test.ts'],
+    setupFiles: ['./tests/setup.ts'],
     coverage: {
       provider: 'v8', include: ['src/**/*.{ts,vue}'],
       reporter: ['text', 'html', 'json-summary'],

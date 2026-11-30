@@ -352,6 +352,17 @@ def extract_json(raw: str) -> dict:
     return parsed
 
 
+def model_line_number(value, fallback: int) -> int:
+    """Models often answer with ranges or strings; keep only usable positive line numbers."""
+    if isinstance(value, bool):
+        return fallback
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+    return number if number >= 1 else fallback
+
+
 def sanitize_anchors(items, valid_paths: set[str]) -> list[dict]:
     if not isinstance(items, list):
         return []
@@ -362,8 +373,8 @@ def sanitize_anchors(items, valid_paths: set[str]) -> list[dict]:
         path = str(item.get("path", "")).strip()
         if path not in valid_paths:
             continue
-        line = max(1, int(item.get("line") or 1))
-        end = max(line, int(item.get("end") or line))
+        line = model_line_number(item.get("line"), 1)
+        end = max(line, model_line_number(item.get("end"), line))
         verified.append({
             "path": path,
             "line": line,
@@ -512,14 +523,17 @@ def explain_change_with_llm(cfg: dict, change_pack: dict, valid_paths: set[str])
     raw = call_llm(cfg, system_prompt, json.dumps(change_pack, ensure_ascii=False))
     parsed = extract_json(raw)
     risks = []
-    for item in (parsed.get("riskPoints") or [])[:5]:
+    risk_points = parsed.get("riskPoints")
+    for item in (risk_points if isinstance(risk_points, list) else [])[:5]:
         if isinstance(item, dict) and item.get("title"):
             risks.append({
                 "title": str(item["title"])[:100],
                 "detail": str(item.get("detail") or "")[:320],
                 "anchors": sanitize_anchors(item.get("anchors"), valid_paths),
             })
-    tests = [str(x)[:160] for x in (parsed.get("testSuggestions") or [])[:5] if isinstance(x, str) and x.strip()]
+    suggestions = parsed.get("testSuggestions")
+    tests = [str(x)[:160] for x in (suggestions if isinstance(suggestions, list) else [])[:5]
+             if isinstance(x, str) and x.strip()]
     return {
         "mode": "llm",
         "model": cfg["model"],
@@ -539,7 +553,9 @@ def answer_question_with_llm(cfg: dict, question_pack: dict, valid_paths: set[st
     )
     raw = call_llm(cfg, system_prompt, json.dumps(question_pack, ensure_ascii=False))
     parsed = extract_json(raw)
-    points = [str(x)[:200] for x in (parsed.get("keyPoints") or [])[:5] if isinstance(x, str) and x.strip()]
+    key_points = parsed.get("keyPoints")
+    points = [str(x)[:200] for x in (key_points if isinstance(key_points, list) else [])[:5]
+              if isinstance(x, str) and x.strip()]
     return {
         "mode": "llm",
         "model": cfg["model"],
