@@ -348,9 +348,13 @@
 BASE=http://127.0.0.1:8765
 JAR=/tmp/impact-cookie.txt
 
+# 0. 本机演示账号与密码见 data/local/demo-credentials.txt，用环境变量传入，避免把密码写进脚本
+export DEMO_USER='<演示账号>'
+export DEMO_PASSWORD='<本机演示密码>'
+
 # 1. 登录，保存 Cookie
 curl -s -c "$JAR" -H 'Content-Type: application/json' \
-  -d '{"username":"developer","password":"12345678"}' \
+  -d "{\"username\":\"$DEMO_USER\",\"password\":\"$DEMO_PASSWORD\"}" \
   "$BASE/api/auth/login"
 
 # 2. 当前用户
