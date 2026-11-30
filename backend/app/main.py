@@ -1,4 +1,5 @@
 import json
+import re
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path, PureWindowsPath
@@ -14,7 +15,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import git_service as git, llm_service, repo_analyzer, topology_builder
+from . import export_service, git_service as git, llm_service, repo_analyzer, topology_builder
 from .bootstrap import DEMO_PASSWORD, DEMO_ROLES, uses_demo_password
 from .config import Settings
 from .models import (
@@ -984,6 +985,45 @@ def create_app(settings=None):
         db.add(record)
         db.commit()
         return review_json(record, {user.id: user})
+
+    @app.get("/api/projects/{project_id}/reviews/export")
+    def export_reviews(start: str, end: str, fields: str = "",
+                       page: int = Query(1, ge=1, le=100000),
+                       page_size: int = Query(50, ge=1, le=export_service.MAX_PAGE_SIZE),
+                       project=Depends(project_access), db=Depends(db_session)):
+        try:
+            begin, finish = export_service.time_range(start, end)
+            chosen = export_service.select_fields(fields)
+        except export_service.ExportError as exc:
+            raise HTTPException(422, f"参数 {exc.field} 无效：{exc}") from exc
+        query = (
+            select(
+                ReviewRecord.id, ReviewRecord.task_id, User.username.label("author"),
+                ReviewRecord.verdict, ReviewRecord.test_status, ReviewRecord.comment,
+                ReviewRecord.test_notes, ReviewRecord.created_at,
+            )
+            .join(AnalysisTask, AnalysisTask.id == ReviewRecord.task_id)
+            .join(User, User.id == ReviewRecord.author_id)
+            .where(AnalysisTask.project_id == project.id,
+                   ReviewRecord.created_at >= begin, ReviewRecord.created_at <= finish)
+        )
+        total = db.scalar(select(func.count()).select_from(query.subquery()))
+        rows = db.execute(
+            query.order_by(ReviewRecord.created_at.desc(), ReviewRecord.id.desc())
+            .offset((page - 1) * page_size).limit(page_size)
+        ).mappings().all()
+        filename = "reviews-{}.csv".format(
+            "-".join(part for part in re.sub(r"[^0-9A-Za-z]+", "-", f"{start}-{end}").split("-") if part)
+        )
+        return Response(
+            "\ufeff" + export_service.render_csv([dict(row) for row in rows], chosen),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "X-Total-Count": str(total),
+                "X-Result-Count": str(len(rows)),
+            },
+        )
 
     @app.get("/api/projects/{project_id}/notes")
     def list_notes(project=Depends(project_access), db=Depends(db_session)):
