@@ -1,0 +1,24 @@
+{
+  "before": {
+    "cyclomatic_proxy": 104,
+    "effective_lines": 200
+  },
+  "after": {
+    "cyclomatic_proxy": 87,
+    "effective_lines": 173
+  },
+  "extracted_helper": {
+    "cyclomatic_proxy": 18,
+    "effective_lines": 30
+  },
+  "fixtures": "TinyDB comparison B, direct and PR",
+  "equal_output_hashes": [
+    "completed 3 e4e7032cce241373c6112a8751f7c6007cb115353c81d92adad54f37229fe692",
+    "completed 3 058883611a8bb4c3f30bfef1ce6681318f167e385c0e5bc09fb09d993831ded5"
+  ],
+  "feature_coverage": {
+    "covered_executable_lines": 12,
+    "executable_lines": 12,
+    "percent": 100.0
+  }
+}

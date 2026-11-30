@@ -2,14 +2,14 @@ import json
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path, PureWindowsPath
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, or_, select
+from pydantic import BaseModel, Field, StrictBool
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -114,6 +114,11 @@ class NoteUpdate(BaseModel):
     file_path: str | None = Field(default=None, max_length=500)
     line_number: int | None = Field(default=None, ge=0)
     task_id: int | None = Field(default=None, gt=0)
+
+
+class NoteBatchStatus(BaseModel):
+    note_ids: list[Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]] = Field(min_length=1, max_length=100)
+    resolved: StrictBool
 
 
 class AskInput(BaseModel):
@@ -1030,6 +1035,23 @@ def create_app(settings=None):
         db.add(note)
         db.commit()
         return note_json(note, {user.id: user})
+
+    @app.post("/api/projects/{project_id}/notes/batch-status")
+    def update_note_statuses(data: NoteBatchStatus, project=Depends(project_access),
+                             _=Depends(project_contributor), db=Depends(db_session)):
+        note_ids = list(dict.fromkeys(data.note_ids))
+        statement = (
+            update(MaintenanceNote)
+            .where(MaintenanceNote.project_id == project.id, MaintenanceNote.id.in_(note_ids))
+            .values(resolved=int(data.resolved))
+            .returning(MaintenanceNote.id)
+        )
+        updated_ids = db.scalars(statement).all()
+        if len(updated_ids) != len(note_ids):
+            db.rollback()
+            raise HTTPException(404, "批量更新包含不存在的维护便签。")
+        db.commit()
+        return {"note_ids": note_ids, "resolved": data.resolved, "updated_count": len(updated_ids)}
 
     @app.patch("/api/projects/{project_id}/notes/{note_id}")
     def update_note(note_id: int, data: NoteUpdate, project=Depends(project_access),

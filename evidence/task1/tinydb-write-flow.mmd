@@ -1,0 +1,12 @@
+flowchart TD
+    A["Table.upsert"] --> B{"是否有查询条件或文档 ID"}
+    B -->|"无"| H["抛出 ValueError"]
+    B -->|"有"| C["Table.update"]
+    C --> D["Table._update_table"]
+    D --> E["Storage.read 读取全部表"]
+    D --> F["执行 updater 并替换当前表"]
+    D --> G["Storage.write 写回全部表"]
+    C --> I{"是否返回更新 ID"}
+    I -->|"有"| J["返回更新 ID"]
+    I -->|"无"| K["Table.insert"]
+    K --> D

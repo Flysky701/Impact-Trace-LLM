@@ -1,0 +1,11 @@
+--- round2/backend/app/main.py
++++ final/backend/app/main.py
+@@ -1039,7 +1039,7 @@
+     @app.post("/api/projects/{project_id}/notes/batch-status")
+     def update_note_statuses(data: NoteBatchStatus, project=Depends(project_access),
+                              _=Depends(project_contributor), db=Depends(db_session)):
+-        note_ids = data.note_ids
++        note_ids = list(dict.fromkeys(data.note_ids))
+         statement = (
+             update(MaintenanceNote)
+             .where(MaintenanceNote.project_id == project.id, MaintenanceNote.id.in_(note_ids))

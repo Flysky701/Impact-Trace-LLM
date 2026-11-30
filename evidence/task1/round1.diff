@@ -1,0 +1,38 @@
+--- round1/backend/app/main.py
++++ final/backend/app/main.py
+@@ -9,7 +9,7 @@
+ from fastapi.responses import FileResponse, JSONResponse
+ from fastapi.staticfiles import StaticFiles
+ from pydantic import BaseModel, Field, StrictBool
+-from sqlalchemy import delete, func, or_, select
++from sqlalchemy import delete, func, or_, select, update
+ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+ from sqlalchemy.exc import IntegrityError
+ from starlette.middleware.trustedhost import TrustedHostMiddleware
+@@ -1039,13 +1039,19 @@
+     @app.post("/api/projects/{project_id}/notes/batch-status")
+     def update_note_statuses(data: NoteBatchStatus, project=Depends(project_access),
+                              _=Depends(project_contributor), db=Depends(db_session)):
+-        for note_id in data.note_ids:
+-            note = db.get(MaintenanceNote, note_id)
+-            if not note or note.project_id != project.id:
+-                raise HTTPException(404, "批量更新包含不存在的维护便签。")
+-            note.resolved = int(data.resolved)
+-            db.commit()
+-        return {"note_ids": data.note_ids, "resolved": data.resolved, "updated_count": len(data.note_ids)}
++        note_ids = list(dict.fromkeys(data.note_ids))
++        statement = (
++            update(MaintenanceNote)
++            .where(MaintenanceNote.project_id == project.id, MaintenanceNote.id.in_(note_ids))
++            .values(resolved=int(data.resolved))
++            .returning(MaintenanceNote.id)
++        )
++        updated_ids = db.scalars(statement).all()
++        if len(updated_ids) != len(note_ids):
++            db.rollback()
++            raise HTTPException(404, "批量更新包含不存在的维护便签。")
++        db.commit()
++        return {"note_ids": note_ids, "resolved": data.resolved, "updated_count": len(updated_ids)}
+ 
+     @app.patch("/api/projects/{project_id}/notes/{note_id}")
+     def update_note(note_id: int, data: NoteUpdate, project=Depends(project_access),

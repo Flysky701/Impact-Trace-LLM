@@ -1,0 +1,21 @@
+F                                                                        [100%]
+================================== FAILURES ===================================
+_________ test_batch_deduplicates_in_input_order_and_can_be_repeated __________
+tests\test_note_batch_status.py:63: in test_batch_deduplicates_in_input_order_and_can_be_repeated
+    assert change(batch, [2, 1, 2]) == expected
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+tests\test_note_batch_status.py:38: in change
+    return route.endpoint(NoteBatchStatus(note_ids=ids, resolved=resolved), project=db.get(Project, 1), db=db)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+app\main.py:1052: in update_note_statuses
+    raise HTTPException(404, "批量更新包含不存在的维护便签。")
+E   fastapi.exceptions.HTTPException: 404: 批量更新包含不存在的维护便签。
+============================== warnings summary ===============================
+..\..\..\.venv\Lib\site-packages\fastapi\testclient.py:1
+  .venv\Lib\site-packages\fastapi\testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_note_batch_status.py::test_batch_deduplicates_in_input_order_and_can_be_repeated
+1 failed, 12 deselected, 1 warning in 4.54s

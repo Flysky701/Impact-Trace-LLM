@@ -553,6 +553,39 @@ def _architecture_impact(profile, before_snap, after_snap, files, callers):
     ]
 
 
+def _flow_comparisons(changed_pairs, changes):
+    change_by_path = {c["path"]: c for c in changes}
+    flow_comparisons = []
+    for before_s, after_s, status in changed_pairs[:10]:
+        ref = after_s or before_s
+        if ref.get("test"):
+            continue
+        topic = _split_words(ref["qualified"])
+        b_steps = _summarize_symbol_steps(before_s, 6) if before_s else []
+        a_steps = _summarize_symbol_steps(after_s, 6) if after_s else []
+        file_diff = change_by_path.get(ref["path"], {})
+        for st in b_steps:
+            anc = st["anchors"][0]
+            hit = any(x <= anc["end"] and y >= anc["line"] for x, y in file_diff.get("before", []))
+            st["changeTag"] = "deleted" if status == "deleted" else ("modified" if hit else "unchanged")
+        for st in a_steps:
+            anc = st["anchors"][0]
+            hit = any(x <= anc["end"] and y >= anc["line"] for x, y in file_diff.get("after", []))
+            st["changeTag"] = "added" if status == "added" else ("modified" if hit else "unchanged")
+
+        flow_comparisons.append({
+            "id": ref["id"],
+            "plainTitle": f"「{topic}」执行流程" if topic != "核心步骤" else f"「{ref['name']}」处理流程",
+            "symbolName": ref["qualified"],
+            "moduleId": ref["module"],
+            "status": status,
+            "path": ref["path"],
+            "beforeSteps": b_steps,
+            "afterSteps": a_steps,
+        })
+    return flow_comparisons
+
+
 def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
                    user_prompt: str = "", llm_cfg: dict | None = None, use_llm: bool = False,
                    *, pull_request_files: list[dict] | None = None) -> dict:
@@ -612,36 +645,7 @@ def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
         if before_s["status"] == "deleted" and sid not in seen_old:
             changed_pairs.append((before_s, None, "deleted"))
 
-    # Plain-language Before vs After flow comparisons!
-    change_by_path = {c["path"]: c for c in changes}
-    flow_comparisons = []
-    for before_s, after_s, status in changed_pairs[:10]:
-        ref = after_s or before_s
-        if ref.get("test"):
-            continue
-        topic = _split_words(ref["qualified"])
-        b_steps = _summarize_symbol_steps(before_s, 6) if before_s else []
-        a_steps = _summarize_symbol_steps(after_s, 6) if after_s else []
-        file_diff = change_by_path.get(ref["path"], {})
-        for st in b_steps:
-            anc = st["anchors"][0]
-            hit = any(x <= anc["end"] and y >= anc["line"] for x, y in file_diff.get("before", []))
-            st["changeTag"] = "deleted" if status == "deleted" else ("modified" if hit else "unchanged")
-        for st in a_steps:
-            anc = st["anchors"][0]
-            hit = any(x <= anc["end"] and y >= anc["line"] for x, y in file_diff.get("after", []))
-            st["changeTag"] = "added" if status == "added" else ("modified" if hit else "unchanged")
-
-        flow_comparisons.append({
-            "id": ref["id"],
-            "plainTitle": f"「{topic}」执行流程" if topic != "核心步骤" else f"「{ref['name']}」处理流程",
-            "symbolName": ref["qualified"],
-            "moduleId": ref["module"],
-            "status": status,
-            "path": ref["path"],
-            "beforeSteps": b_steps,
-            "afterSteps": a_steps,
-        })
+    flow_comparisons = _flow_comparisons(changed_pairs, changes)
 
     old_changed_ids = {before_s["id"] for before_s, _, _ in changed_pairs if before_s}
     new_changed_ids = {after_s["id"] for _, after_s, _ in changed_pairs if after_s}
