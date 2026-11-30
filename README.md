@@ -29,11 +29,13 @@ python -m venv .venv
 # 2. 构建前端
 cd frontend && npm ci && npm run build && cd ..
 
-# 3. 启动（Windows 可直接运行 .\scripts\start-local.ps1）
-cd backend && ../.venv/bin/python -m uvicorn app.main:create_app --factory --port 8765
+# 3. 初始化演示账号并启动（Windows 可在仓库根目录运行 .\scripts\start-local.ps1）
+cd backend
+../.venv/bin/python -m app.bootstrap && \
+  ../.venv/bin/python -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8765
 ```
 
-打开 <http://127.0.0.1:8765>，用 `developer` / `12345678` 登录（首次启动自动创建演示账号）。仓库接入步骤见[本机启动与开发](docs/local-development.md#接入-tinydb)。
+打开 <http://127.0.0.1:8765>，用初始化时创建的演示账号 `developer` / `12345678` 登录。仓库接入步骤见[本机启动与开发](docs/local-development.md#接入-tinydb)。
 
 ## Docker 部署
 
@@ -161,7 +163,7 @@ cd Impact-Trace-LLM
 local 模式下 `developer` 也可点击该按钮自行配置；server 模式只有系统管理员可以设置全站模型。未配置时静态分析与审阅仍可正常使用，只是没有 AI 解读。
 
 **用 curl 调接口返回 403「请求缺少同源操作标识」。**
-所有写请求必须带 `X-Requested-With: ImpactTrace`，且 `Origin` 必须是本站地址，详见[接口文档](docs/api.md)。
+所有写请求必须带 `X-Requested-With: ImpactTrace`。如果请求带 `Origin`，其值必须与本站地址一致。详见[接口文档](docs/api.md)。
 
 **发起分析后请求很久不返回。**
 分析在请求内同步执行，大仓库或启用 AI 解读时耗时较长。可先关闭 `use_llm` 只跑静态分析，或调大反向代理的超时时间。

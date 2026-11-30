@@ -2,7 +2,7 @@
 
 本文档面向需要调用 ImpactTrace 后端接口的开发者，覆盖鉴权约定、权限模型、核心资源与错误码。全部端点由 FastAPI 声明，完整 schema 可在服务启动后访问 `/docs`（Swagger UI）或 `/openapi.json` 查看。
 
-**核对基准**：`backend/app/main.py`（2026-11-30，`ab9b07e`）。文中每条业务规则均可在源码中找到对应实现，路径与行为不符时以源码为准。
+本页沿用 PR #2 的文档底稿，使用 Codex 按源码辅助修订。以 `ab9b07e` 为行为基准，通过 OpenAPI、端点实现和本地调用核验抽样的 16 项行为。逐项位置与结果见[一致性核验记录](../evidence/task3/document-audit.md)。
 
 ## 1. 通用约定
 
@@ -24,23 +24,23 @@
 1. 请求头 `X-Requested-With: ImpactTrace`；
 2. 若请求带 `Origin`，必须与本站公开地址一致。
 
-缺任一条件返回 `403`（`请求缺少同源操作标识。` / `不允许跨站修改数据。`）。这是纯前端调用时最容易遗漏的一条，curl 调试必须手动加上。
+缺少操作标识或发送了不匹配的 `Origin` 时返回 `403`。使用 curl 时需手动添加操作标识。
 
 ### 1.4 错误响应
 
-所有业务错误统一为：
+业务代码抛出的错误通常以字符串形式返回：
 
 ```json
 { "detail": "请填写变更说明或任务标题。" }
 ```
 
-`detail` 为可直接展示给用户的中文提示，前端原样呈现，不需要前端再维护一张错误码文案表。
+`detail` 为字符串时可直接展示。FastAPI 请求参数校验失败同样返回 `422`，此时 `detail` 是包含 `loc`、`msg` 与 `type` 的错误条目数组。
 
 ### 1.5 时间与版本
 
 - 所有 `created_at` / `expires_at` 字段均为 **Unix 秒**（`int(time.time())`，UTC），不是 ISO 字符串，也不带时区。
-- 版本引用（`revision`、`base_ref`、`head_ref`）接受分支名、标签名、短 SHA、完整 SHA，以及特殊值 `WORKTREE`（工作区当前状态，不落盘缓存）。
-- 分析任务会把解析结果解析为完整 SHA 存库（`base_sha` / `head_sha`），分支移动不会改变历史结果。
+- 版本引用通常接受分支名、标签名、短 SHA 与完整 SHA。文件、源码和部分分析入口额外支持 `WORKTREE`，表示未冻结的工作区。PR 比较需要已提交的 Git 引用。
+- 固定版本分析保存完整 SHA。使用 `WORKTREE` 的预审记录保留 `WORKTREE` 标识，后续工作区编辑可能影响源码定位。
 
 ### 1.6 权限模型
 
@@ -56,7 +56,7 @@
 
 - `admin` 对所有项目视为 `maintainer`；server 模式下只有 admin 能创建、调整项目分配。
 - 项目 `owner` 自动是 `maintainer`，`reviewer_id` 指向的账号自动是 `collaborator`。
-- `reviewer` 角色的账号不能创建项目、不能修改工作副本，但可以提交审阅结论。
+- `reviewer` 角色的账号不能创建项目；项目级别为 `collaborator` 时可提交审阅结论，修改工作副本要求 `maintainer`。
 - 无权访问的项目统一返回 `404`（而不是 `403`），避免泄露项目是否存在。
 
 ## 2. 端点总览
@@ -142,7 +142,7 @@
 | `owner_id` | int | 否 | 仅 server 模式生效，由管理员指定开发者 |
 | `reviewer_id` | int | 否 | 指定审核者，角色必须是 `reviewer` |
 
-响应 `201`，返回项目对象。错误：`403` 无权重（reviewer 在 local 模式不能建项目）、`409` 工作副本或 Git 元数据已被其他项目占用、`422` 路径不在允许目录 / 不是 Git 仓库 / 审核者无效。
+响应 `201`，返回项目对象。权限不足返回 `403`，路径越界、仓库无效或审核者无效返回 `422`。server 模式下，工作副本或 Git 元数据已被项目占用时返回 `409`。
 
 ### GET /api/projects/{project_id}
 
@@ -165,11 +165,11 @@
 | `GET .../refs` | — | `{current_branch, head_sha, branches[], tags[], has_origin, remote_branches[]}`，分支项含 `{name, sha, short_sha, date, subject, current}` |
 | `GET .../commits` | `revision`、`offset`(≥0)、`limit`(1–50，默认 20) | `{revision, total, commits[]}`，提交项含 `{sha, short_sha, author, date, subject}` |
 | `GET .../commits/{revision}` | — | 提交详情：作者、时间、父提交、`files[]`（含 `additions` / `deletions` / `status`） |
-| `GET .../files` | `revision`（必填）、`limit`(1–5000) | 该版本的扁平文件列表（含 `path`、`size` 等） |
+| `GET .../files` | `revision`（必填）、`limit`(1–5000，默认 1000) | `{revision, files: [{path, oid}], truncated}` |
 | `GET .../source` | `revision`、`file`（必填） | `{path, revision, text, truncated}`；超过大小上限会截断并标记 |
 | `GET .../source/pdf` | `revision`、`file` | `application/pdf` 字节流；仅对 PDF 路径有效 |
 
-所有读取都走 Git 对象（`ls-tree` / `show`），**不 checkout、不执行**被分析仓库的代码。`file` 只接受仓库内相对路径，含 `..`、绝对路径或盘符的请求返回 `422`。
+固定版本走 Git 对象，`WORKTREE` 读取经仓库范围校验的普通文件。读取无需切换分支或运行目标代码。`file` 使用仓库相对路径，路径无效返回 `422`。
 
 ## 6. 架构概览
 
@@ -179,11 +179,11 @@
 
 ### GET .../topology
 
-参数 `revision`。返回三层架构图：`{repoName, level1[], level2, level3, edges, ...}`，节点携带 `anchors[]` 供前端跳转源码；同时叠加未解决批注的计数。按 `(project_id, revision)` 唯一缓存。
+参数 `revision`。返回 `{repoName, language, revision, commit, stats, l1, l2, l3, dataGraph}`，其中 `l1` 包含 `nodes` 和 `edges`，`l2` 与 `l3` 分别按父节点索引。节点携带源码锚点，未解决批注计数按请求叠加。固定版本按 `(project_id, revision)` 唯一缓存。
 
 ### POST .../overview/generate
 
-请求 `{revision, use_llm}`。先跑启发式概览，`use_llm=true` 时再调用模型润色；模型失败时保留启发式结果并标记 `source_mode`。需要项目 `collaborator` 及以上权限。
+请求 `{revision, use_llm}`。具有项目访问权限的用户可发起生成。`use_llm=false` 生成启发式概览，`use_llm=true` 时调用模型。模型错误会返回 `422`；调用方可以用 `false` 重试。
 
 ## 7. 变更审阅（核心）
 
@@ -354,6 +354,7 @@ export DEMO_PASSWORD='<本机演示密码>'
 
 # 1. 登录，保存 Cookie
 curl -s -c "$JAR" -H 'Content-Type: application/json' \
+  -H 'X-Requested-With: ImpactTrace' \
   -d "{\"username\":\"$DEMO_USER\",\"password\":\"$DEMO_PASSWORD\"}" \
   "$BASE/api/auth/login"
 

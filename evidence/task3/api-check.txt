@@ -1,0 +1,6 @@
+A01–A04, A06: project and query bounds match actual OpenAPI. Validation detail is an array.
+A07–A08: TinyDB response fields ['oid', 'path'] ['commit', 'dataGraph', 'l1', 'l2', 'l3', 'language', 'repoName', 'revision', 'stats']
+A05, A09–A10: initial login 401; after bootstrap 200 plus cookie, missing write header 403.
+Python SQLite 3.50.4
+A11–A12, A15: supplied values accepted; overview uses project access dependency.
+A13–A14, A16: verification by source inspection is recorded in document-audit.md.
