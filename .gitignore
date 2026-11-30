@@ -27,13 +27,30 @@ Desktop.ini
 
 # Python and frontend outputs
 .venv/
+venv/
+env/
 __pycache__/
 *.py[cod]
+*.so
 .pytest_cache/
 pytest-cache-files-*/
 .coverage*
 htmlcov/
 coverage.xml
+
+# Python tool caches
+.mypy_cache/
+.ruff_cache/
+.pyre/
+.hypothesis/
+
+# Python build artifacts
+build/
+dist/
+*.egg-info/
+*.egg
+
+# Frontend
 node_modules/
 frontend/dist/
 frontend/coverage/
