@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | E1 | `E1-build-first.log` | 任务二 | 首次执行 `scripts/build.ps1` 的四阶段耗时与产物 |
 | E1 | `E1-build-second.log` | 任务二 | 第二次（增量）执行同一脚本的结果 |
-| E2 | `E2-pytest-backend.log` | 任务一 | 后端 60 项用例与 `--cov=app` 输出，总覆盖率 91.77% |
+| E2 | `E2-pytest-backend.log` | 任务一 | 后端 61 项用例与 `--cov=app` 输出，总覆盖率 91.80% |
 | E2 | `E2-coverage-backend.xml` | 任务一 | Cobertura 格式覆盖率原始数据（可导入 IDE 复核） |
 | E2 | `E2-vitest-frontend.log` | 任务一 | 前端 39 项用例与 v8 覆盖率（行 87%） |
 | E3 | `E3-dependency-tree.txt` | 任务二 | `pipdeptree` 完整依赖树 |
