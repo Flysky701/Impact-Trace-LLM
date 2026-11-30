@@ -8,6 +8,33 @@
 
 ImpactTrace 部署在服务器上，开发者和审核者通过浏览器访问同一个工作台。服务器连接公司 Git 仓库，保存 Pull Request、架构影响和审核记录。系统管理员分配工作副本、开发者和审核者，并管理全站 AI。
 
+## 环境要求
+
+| 组件 | 版本 | 说明 |
+| --- | --- | --- |
+| Python | 3.13 | 后端与代码解析；依赖锁定在 `backend/requirements.lock` |
+| Node.js | 24 | 前端构建；依赖锁定在 `frontend/package-lock.json` |
+| Git | 2.29+ | 读取被分析仓库的 Git 对象；同步分支使用 `--refmap` 与 `--no-write-fetch-head` |
+| Docker + Compose V2（可选） | — | 服务器模式部署 |
+
+Kotlin 离线分析需要额外安装 `backend/requirements-analysis.txt` 中的 tree-sitter 依赖；未安装时 Python 项目与其余功能不受影响，分析 Kotlin 仓库会返回 `422` 并提示安装。
+
+## 快速开始
+
+```bash
+# 1. 后端依赖（Windows 将 .venv/bin 换成 .venv\Scripts）
+python -m venv .venv
+.venv/bin/python -m pip install -r backend/requirements.lock -r backend/requirements-analysis.txt
+
+# 2. 构建前端
+cd frontend && npm ci && npm run build && cd ..
+
+# 3. 启动（Windows 可直接运行 .\scripts\start-local.ps1）
+cd backend && ../.venv/bin/python -m uvicorn app.main:create_app --factory --port 8765
+```
+
+打开 <http://127.0.0.1:8765>，用 `developer` / `12345678` 登录（首次启动自动创建演示账号）。仓库接入步骤见[本机启动与开发](docs/local-development.md#接入-tinydb)。
+
 ## Docker 部署
 
 在项目根目录的 `.env` 中设置团队实际访问的地址，例如 `IMPACT_PUBLIC_URL=http://review.intra.example:8765`。在服务器上运行：
@@ -54,6 +81,9 @@ GitHub 公开仓库：[Flysky701/Impact-Trace-LLM](https://github.com/Flysky701/
 
 | 文档 | 内容 |
 | --- | --- |
+| [文档索引](docs/README.md) | 按读者整理的全部文档与阅读路线 |
+| [接口文档](docs/api.md) | 鉴权、权限模型、核心端点、错误码与调用示例 |
+| [变更记录](CHANGELOG.md) | 按版本记录新增、变更与移除 |
 | [项目现状](docs/project-status.md) | 按正式实现、实验、原型区分 F1～F10 的完成情况与缺口 |
 | [项目定位](docs/project-brief.md) | 背景、目标、范围与待澄清问题 |
 | [本机启动与开发](docs/local-development.md) | 依赖安装、账号初始化、启动和测试命令 |
@@ -90,9 +120,9 @@ GitHub 公开仓库：[Flysky701/Impact-Trace-LLM](https://github.com/Flysky701/
 
 课程约束与首版范围已确认，技术方案已作为实施基线记录；具体依赖版本和标注为待验证的能力仍需实验，不能视为已实现。
 
-## 本地开始
+## 本地开发
 
-先按[本机启动与开发](docs/local-development.md)安装锁定依赖并启动。样例检查脚本使用 Python 3.13 与 Git，复现步骤见样例验证文档。下一项开发从正式解析与快照保存开始，随后打通 TinyDB 案例 B 的两个版本差异及影响路径，见[阶段计划](docs/roadmap.md)。
+安装细节、账号初始化、测试与覆盖率命令见[本机启动与开发](docs/local-development.md)；样例复现步骤见[样例验证](docs/sample-validation.md)；后续里程碑见[阶段计划](docs/roadmap.md)。
 
 在其他目录或机器获取项目：
 
@@ -100,5 +130,42 @@ GitHub 公开仓库：[Flysky701/Impact-Trace-LLM](https://github.com/Flysky701/
 git clone https://github.com/Flysky701/Impact-Trace-LLM.git
 cd Impact-Trace-LLM
 ```
+
+## 配置项
+
+全部配置通过环境变量或根目录 `.env` 提供，可从 [.env.example](.env.example) 复制。页面中保存的模型配置优先于环境变量。
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `IMPACT_MODE` | `local` | `local` 本机演示、`server` 团队部署；决定账号创建方式、仓库分配与 `/api/dev/*` 是否可用 |
+| `IMPACT_REPOSITORY_ROOTS` | local 为 `data/local/`，server 为 `data/server/repositories/` | 允许接入的仓库目录。多个目录用系统分隔符：Windows 为 `;`，Linux/macOS 为 `:` |
+| `IMPACT_DATABASE_URL` | `sqlite:///data/<mode>/impacttrace.db` | 数据库连接串，默认 SQLite 文件 |
+| `IMPACT_PUBLIC_URL` | 空 | server 模式必填，浏览器实际访问的地址，用于 Host 与 Origin 校验 |
+| `IMPACT_SECURE_COOKIES` | 自动 | `1` 强制会话 Cookie 带 `Secure`；HTTPS 部署时默认开启 |
+| `IMPACT_LLM_PROVIDER` | `openai_compatible` | 协议：`openai_compatible` / `gemini` / `anthropic` |
+| `IMPACT_LLM_BASE_URL` | `https://api.deepseek.com/v1` | 模型服务地址 |
+| `IMPACT_LLM_API_KEY` | 空 | 密钥；也可由管理员在「AI 模型设置」中填写 |
+| `IMPACT_LLM_MODEL` | `deepseek-chat` | 模型名称 |
+| `IMPACT_OPENAI_PROXY` | 空 | 仅当调用 OpenAI 官方接口时使用的 HTTP 代理 |
+| `IMPACT_PORT`、`IMPACT_BIND_ADDRESS` | `8765`、`0.0.0.0` | 仅供 `compose.yaml` 发布端口使用 |
+
+## 常见问题
+
+**启动时报 `Python environment is missing` 或 `Frontend build is missing`。**
+`scripts/start-local.ps1` 要求 `.venv` 位于仓库根目录，且 `frontend/dist/index.html` 已生成。先完成「快速开始」的第 1、2 步。
+
+**登录后看不到任何项目，或接入仓库提示路径不在允许目录。**
+项目需要在界面中「接入仓库」，路径必须位于 `IMPACT_REPOSITORY_ROOTS` 之内。Windows 上多个目录用 `;` 分隔，Linux/macOS 用 `:`。
+
+**右上角一直显示「AI 模型 · 未配置」。**
+local 模式下 `developer` 也可点击该按钮自行配置；server 模式只有系统管理员可以设置全站模型。未配置时静态分析与审阅仍可正常使用，只是没有 AI 解读。
+
+**用 curl 调接口返回 403「请求缺少同源操作标识」。**
+所有写请求必须带 `X-Requested-With: ImpactTrace`，且 `Origin` 必须是本站地址，详见[接口文档](docs/api.md)。
+
+**发起分析后请求很久不返回。**
+分析在请求内同步执行，大仓库或启用 AI 解读时耗时较长。可先关闭 `use_llm` 只跑静态分析，或调大反向代理的超时时间。
+
+## 许可证
 
 许可证尚未确定；公开发布或分发前应补充相应授权说明。
