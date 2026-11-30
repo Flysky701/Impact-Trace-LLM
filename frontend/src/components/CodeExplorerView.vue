@@ -1,6 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { api, type Commit, type RepoRefs, type Source, type Tree } from '../api'
+import { computed, nextTick, ref, shallowRef, watch } from 'vue'
+import { api, type Commit, type DrawerFocus, type MaintenanceNote, type RepoRefs, type Source, type Tree } from '../api'
+import MarkdownPreview from './MarkdownPreview.vue'
+import HtmlFilePreview from './HtmlFilePreview.vue'
+import PdfFilePreview from './PdfFilePreview.vue'
 
 const props = defineProps<{
   projectId: number
@@ -10,87 +13,177 @@ const props = defineProps<{
   totalCommits: number
   initialRef?: string
   initialFile?: string
+  targetFile?: string
+  targetLine?: number | null
+  notes?: MaintenanceNote[]
+  canWrite?: boolean
   highlightRange?: [number, number] | null
 }>()
 
 const emit = defineEmits<{
   openCommits: []
   error: [err: unknown]
+  inspect: [focus: DrawerFocus]
 }>()
 
 const activeRef = ref(props.initialRef || props.refs?.current_branch || 'HEAD')
 const currentDir = ref('')
 const filterText = ref('')
-const treeData = ref<Tree | null>(null)
+const treeData = shallowRef<Tree | null>(null)
 const activeSource = ref<Source | null>(null)
-const readmeContent = ref('')
+const activePdf = ref<{ path: string; revision: string } | null>(null)
+const readmeSource = ref<Source | null>(null)
+const sourcePreview = ref(false)
+const markdownFragment = ref('')
+const isMarkdown = (path: string) => /\.md$/i.test(path)
+const isHtml = (path: string) => /\.html?$/i.test(path)
 const busy = ref(false)
 const copied = ref(false)
 const activeHighlight = ref<[number, number] | null>(props.highlightRange || null)
+const sourcePanel = ref<HTMLElement | null>(null)
+let treeRequest = 0
+let fileRequest = 0
+
+function closeFile() {
+  fileRequest += 1
+  busy.value = false
+  activeSource.value = null
+  activePdf.value = null
+  activeHighlight.value = null
+  markdownFragment.value = ''
+}
 
 async function loadTree(refName: string, openFilePath?: string, range?: [number, number] | null) {
+  const request = ++treeRequest
+  closeFile()
   busy.value = true
+  treeData.value = null
+  const projectId = props.projectId
   try {
     activeRef.value = refName
-    const t = await api<Tree>(`/projects/${props.projectId}/files?revision=${encodeURIComponent(refName)}&limit=3500`)
+    readmeSource.value = null
+    const t = await api<Tree>(`/projects/${projectId}/files?revision=${encodeURIComponent(refName)}&limit=3500`)
+    if (request !== treeRequest || projectId !== props.projectId || refName !== activeRef.value) return
     treeData.value = t
     if (openFilePath) {
       const idx = openFilePath.lastIndexOf('/')
       currentDir.value = idx > 0 ? openFilePath.slice(0, idx) : ''
       await openFile(openFilePath, range || null)
     } else {
-      activeSource.value = null
-      activeHighlight.value = null
       await loadReadme(t)
     }
   } catch (err) {
-    emit('error', err)
+    if (request === treeRequest) emit('error', err)
   } finally {
-    busy.value = false
+    if (request === treeRequest) busy.value = false
   }
 }
 
 async function loadReadme(t: Tree) {
-  const prefix = currentDir.value ? `${currentDir.value}/` : ''
-  const readme = t.files.find(f => f.path.toLowerCase() === `${prefix}readme.md`.toLowerCase())
-  if (!readme) { readmeContent.value = ''; return }
+  const dir = currentDir.value
+  const refName = activeRef.value
+  const prefix = dir ? `${dir}/` : ''
+  const readme = t.files.find(f => f.path.startsWith(prefix) && /^readme\.md$/i.test(f.path.slice(prefix.length)))
+  readmeSource.value = null
+  if (!readme) return
   try {
-    const res = await api<Source>(
-      `/projects/${props.projectId}/source?revision=${encodeURIComponent(activeRef.value)}&file=${encodeURIComponent(readme.path)}`,
+    const response = await api<Source>(
+      `/projects/${props.projectId}/source?revision=${encodeURIComponent(t.revision)}&file=${encodeURIComponent(readme.path)}`,
     )
-    readmeContent.value = res.content
+    if (dir === currentDir.value && refName === activeRef.value && t === treeData.value) readmeSource.value = response
   } catch {
-    readmeContent.value = ''
+    // The directory tree is still available when its README cannot be read.
   }
 }
 
 async function openFile(path: string, range: [number, number] | null = null) {
-  busy.value = true
+  const request = ++fileRequest
+  const revision = treeData.value?.revision || activeRef.value
+  activeSource.value = null
+  activePdf.value = null
   activeHighlight.value = range
-  try {
-    activeSource.value = await api<Source>(
-      `/projects/${props.projectId}/source?revision=${encodeURIComponent(activeRef.value)}&file=${encodeURIComponent(path)}`,
-    )
-  } catch (err) {
-    emit('error', err)
-  } finally {
+  sourcePreview.value = false
+  markdownFragment.value = ''
+  if (/\.pdf$/i.test(path)) {
+    activePdf.value = { path, revision }
     busy.value = false
+    return
+  }
+  busy.value = true
+  try {
+    const source = await api<Source>(
+      `/projects/${props.projectId}/source?revision=${encodeURIComponent(revision)}&file=${encodeURIComponent(path)}`,
+    )
+    if (request !== fileRequest) return
+    activeSource.value = source
+    sourcePreview.value = !range && isHtml(path)
+    if (range) {
+      await nextTick()
+      sourcePanel.value?.querySelector('.highlighted')?.scrollIntoView?.({ block: 'center' })
+    }
+  } catch (err) {
+    if (request === fileRequest) emit('error', err)
+  } finally {
+    if (request === fileRequest) busy.value = false
   }
 }
 
 function enterDir(dir: string) {
   currentDir.value = dir
-  activeSource.value = null
-  activeHighlight.value = null
+  closeFile()
   filterText.value = ''
   if (treeData.value) loadReadme(treeData.value)
 }
 
+async function followMarkdownLink(destination: string, sourcePath: string) {
+  const match = /^([^?#]*)(?:\?[^#]*)?(?:#(.*))?$/.exec(destination)
+  if (!match?.[1]) return
+  let linkedPath: string
+  try {
+    linkedPath = decodeURIComponent(match[1])
+  } catch {
+    return
+  }
+  if (/[\\\x00-\x1f]/.test(linkedPath)) return
+  const parts = linkedPath.startsWith('/') ? [] : sourcePath.split('/').slice(0, -1)
+  for (const part of linkedPath.split('/')) {
+    if (!part || part === '.') continue
+    if (part === '..') {
+      if (!parts.length) return
+      parts.pop()
+    } else {
+      parts.push(part)
+    }
+  }
+  const path = parts.join('/')
+  const files = treeData.value?.files ?? []
+  if (!path || (!files.some(file => file.path === path) && files.some(file => file.path.startsWith(`${path}/`)))) {
+    enterDir(path)
+    markdownFragment.value = match[2] || ''
+    return
+  }
+  currentDir.value = parts.slice(0, -1).join('/')
+  const range = /^L(\d+)(?:-L?(\d+))?$/i.exec(match[2] || '')
+  await openFile(path, range ? [Number(range[1]), Number(range[2] || range[1])] : null)
+  if (activeSource.value?.path === path && isMarkdown(path)) {
+    sourcePreview.value = true
+    markdownFragment.value = match[2] || ''
+  }
+}
+
 watch(
-  () => [props.projectId, props.initialRef, props.initialFile, props.highlightRange] as const,
-  ([, refVal, fileVal, rangeVal]) => {
+  () => [props.projectId, props.initialRef, props.targetFile || props.initialFile, props.highlightRange, props.targetLine] as const,
+  ([project, refVal, fileVal, rangeVal, line], previous) => {
     const targetRef = refVal || props.refs?.current_branch || 'HEAD'
-    loadTree(targetRef, fileVal || undefined, rangeVal || null)
+    const range = rangeVal ?? (line ? [line, line] as [number, number] : null)
+    if (fileVal && treeData.value && project === previous?.[0] && targetRef === activeRef.value) {
+      currentDir.value = fileVal.split('/').slice(0, -1).join('/')
+      void openFile(fileVal, range)
+    } else {
+      currentDir.value = ''
+      filterText.value = ''
+      void loadTree(targetRef, fileVal, range)
+    }
   },
   { immediate: true },
 )
@@ -153,7 +246,7 @@ const entries = computed<DirEntry[]>(() => {
 })
 
 const breadcrumbs = computed(() => {
-  const target = activeSource.value ? activeSource.value.path : currentDir.value
+  const target = activePdf.value?.path || activeSource.value?.path || currentDir.value
   if (!target) return []
   const parts = target.split('/')
   return parts.map((part, idx) => ({
@@ -164,6 +257,25 @@ const breadcrumbs = computed(() => {
 })
 
 const sourceLines = computed(() => (activeSource.value?.content || '').split('\n'))
+const lineNotes = computed(() => {
+  const counts = new Map<number, number>()
+  for (const note of props.notes ?? []) {
+    if (!note.resolved && note.file_path === activeSource.value?.path && note.line_number) {
+      counts.set(note.line_number, (counts.get(note.line_number) ?? 0) + 1)
+    }
+  }
+  return counts
+})
+
+function inspectLine(line: number) {
+  const source = activeSource.value
+  if (!source) return
+  emit('inspect', {
+    title: `${source.path} · 第 ${line} 行`, subtitle: '源码行批注', howPlain: '',
+    targetType: 'line', targetKey: `${source.path}::${line}`, revision: source.revision || activeRef.value,
+    filePath: source.path, lineNumber: line, anchors: [{ path: source.path, line, label: source.path }],
+  })
+}
 
 async function copyCode() {
   if (!activeSource.value || !navigator.clipboard) return
@@ -180,13 +292,13 @@ async function copyCode() {
         <div class="ref-select-wrap">
           <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M9.5 3.25a2.25 2.25 0 1 1 3 2.122V6A2.5 2.5 0 0 1 10 8.5H6a1 1 0 0 0-1 1v1.128a2.251 2.251 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.5 0v1.836A2.493 2.493 0 0 1 6 7h4a1 1 0 0 0 1-1v-.628A2.25 2.25 0 0 1 9.5 3.25Z"/></svg>
           <select :value="activeRef" name="codeRefSelect" aria-label="切换分支或版本" @change="loadTree(($event.target as HTMLSelectElement).value)">
-            <option value="WORKTREE">工作区 (未提交实时)</option>
-            <optgroup v-if="refs?.branches?.length" label="分支 (Branches)">
+            <option value="WORKTREE">工作区（含未提交改动）</option>
+            <optgroup v-if="refs?.branches?.length" label="分支">
               <option v-for="b in refs.branches" :key="b.name" :value="b.name">
                 {{ b.name }}{{ b.current ? ' • 当前' : '' }}
               </option>
             </optgroup>
-            <optgroup v-if="refs?.tags?.length" label="标签 (Tags)">
+            <optgroup v-if="refs?.tags?.length" label="标签">
               <option v-for="t in refs.tags" :key="t.name" :value="t.name">{{ t.name }}</option>
             </optgroup>
             <option v-if="activeRef !== 'WORKTREE' && !refs?.branches?.some(b => b.name === activeRef) && !refs?.tags?.some(t => t.name === activeRef)" :value="activeRef">
@@ -199,7 +311,7 @@ async function copyCode() {
           <button type="button" class="crumb-root" @click="enterDir('')">{{ repoName }}</button>
           <template v-for="bc in breadcrumbs" :key="bc.path">
             <span class="crumb-sep">/</span>
-            <span v-if="bc.isLast && activeSource" class="crumb-current">{{ bc.label }}</span>
+            <span v-if="bc.isLast && (activeSource || activePdf)" class="crumb-current">{{ bc.label }}</span>
             <button v-else type="button" class="crumb-btn" @click="enterDir(bc.path)">{{ bc.label }}</button>
           </template>
         </nav>
@@ -211,7 +323,7 @@ async function copyCode() {
           name="fileSearch"
           class="compact-input"
           placeholder="查找文件…"
-          @input="activeSource = null"
+          @input="closeFile"
         />
         <button type="button" class="btn" @click="emit('openCommits')">
           <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M11.93 8.5a4.002 4.002 0 0 1-7.86 0H.75a.75.75 0 0 1 0-1.5h3.32a4.002 4.002 0 0 1 7.86 0h3.32a.75.75 0 0 1 0 1.5Zm-1.43-.75a2.5 2.5 0 1 0-5 0 2.5 2.5 0 0 0 5 0Z"/></svg>
@@ -220,23 +332,43 @@ async function copyCode() {
       </div>
     </div>
 
-    <div v-if="activeSource" class="card code-box">
+    <div v-if="activePdf" class="card code-box">
+      <div class="code-box-head">
+        <div class="row-gap">
+          <button type="button" class="btn btn-sm" @click="enterDir(currentDir)">← 返回目录</button>
+          <code class="mono-path">{{ activePdf.path }}</code>
+        </div>
+      </div>
+      <PdfFilePreview :project-id="projectId" :revision="activePdf.revision" :path="activePdf.path" />
+    </div>
+
+    <div v-else-if="activeSource" class="card code-box">
       <div class="code-box-head">
         <div class="row-gap">
           <button type="button" class="btn btn-sm" @click="enterDir(currentDir)">← 返回目录</button>
           <code class="mono-path">{{ activeSource.path }}</code>
           <span class="muted">{{ sourceLines.length }} 行</span>
-          <span v-if="activeHighlight" class="badge badge-amber">L{{ activeHighlight[0] }}–{{ activeHighlight[1] }}</span>
+          <span v-if="activeHighlight" class="badge badge-blue">L{{ activeHighlight[0] }}–{{ activeHighlight[1] }}</span>
         </div>
-        <button type="button" class="btn btn-sm" @click="copyCode">{{ copied ? '已复制' : '复制' }}</button>
+        <div class="row-gap">
+          <button v-if="isMarkdown(activeSource.path) || isHtml(activeSource.path)" type="button" class="btn btn-sm" @click="sourcePreview = !sourcePreview">
+            {{ sourcePreview ? '查看源码' : isHtml(activeSource.path) ? '预览 HTML' : '预览 Markdown' }}
+          </button>
+          <button type="button" class="btn btn-sm" @click="copyCode">{{ copied ? '已复制' : '复制' }}</button>
+        </div>
       </div>
-      <div class="code-scroll">
+      <HtmlFilePreview v-if="sourcePreview && isHtml(activeSource.path)" :content="activeSource.content" />
+      <MarkdownPreview v-else-if="sourcePreview" :content="activeSource.content" :fragment="markdownFragment" @follow="followMarkdownLink($event, activeSource.path)" />
+      <div v-else ref="sourcePanel" class="code-scroll">
         <pre class="code-table"><code><div
           v-for="(ln, idx) in sourceLines"
           :key="idx"
           class="code-line-row"
           :class="{ highlighted: activeHighlight && idx + 1 >= activeHighlight[0] && idx + 1 <= activeHighlight[1] }"
-        ><span class="gutter-ln">{{ idx + 1 }}</span><span class="code-cell">{{ ln }}</span></div></code></pre>
+        ><span v-if="canWrite || lineNotes.size" class="line-actions">
+            <button v-if="canWrite" type="button" class="line-add" :aria-label="`标注第 ${idx + 1} 行`" @click="inspectLine(idx + 1)">+</button>
+            <button v-if="lineNotes.has(idx + 1)" type="button" class="badge badge-red line-note" :aria-label="`查看第 ${idx + 1} 行的 ${lineNotes.get(idx + 1)} 处批注`" @click="inspectLine(idx + 1)">{{ lineNotes.get(idx + 1) }}</button>
+          </span><span class="gutter-ln">{{ idx + 1 }}</span><span class="code-cell">{{ ln }}</span></div></code></pre>
       </div>
     </div>
 
@@ -278,11 +410,11 @@ async function copyCode() {
         </button>
       </div>
 
-      <div v-if="readmeContent && !filterText" class="card readme-box">
+      <div v-if="readmeSource && !filterText" class="card readme-box">
         <div class="card-head">
-          <span class="card-title">README.md</span>
+          <span class="card-title">{{ readmeSource.path.split('/').at(-1) }}</span>
         </div>
-        <pre class="readme-pre">{{ readmeContent }}</pre>
+        <MarkdownPreview :content="readmeSource.content" :fragment="markdownFragment" @follow="followMarkdownLink($event, readmeSource.path)" />
       </div>
     </template>
   </div>

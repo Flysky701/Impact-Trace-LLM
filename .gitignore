@@ -18,6 +18,7 @@ Desktop.ini
 
 # Local analysis inputs and generated artifacts
 /data/local/
+/data/server/
 /data/generated/
 /reports/generated/
 /logs/

@@ -2,308 +2,198 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import App from '../src/App.vue'
 import {
-  api, ApiError,
-  type AnalysisDetail, type AnalysisSummary, type CommitDetail,
-  type GitStatus, type LlmSettings, type MaintenanceNote, type RepoOverview,
+  api, ApiError, type AnalysisDetail, type ChatMessageItem, type ChatThreadDetail, type ChatThreadSummary,
+  type GitStatus, type MaintenanceNote, type Project, type SendChatMessagePayload, type User,
 } from '../src/api'
+import { anchor, appPath, lineNote, topology, workerPath } from './topologyFixture'
 
-vi.mock('../src/api', async importOriginal => {
-  const original = await importOriginal<typeof import('../src/api')>()
-  return { ...original, api: vi.fn() }
-})
+vi.mock('../src/api', async importOriginal => ({ ...await importOriginal<typeof import('../src/api')>(), api: vi.fn() }))
 
 const mockApi = vi.mocked(api)
-const developer = { id: 1, username: 'dev', role: 'developer' as const }
-const reviewer = { id: 2, username: 'review', role: 'reviewer' as const }
-const baseProject = {
-  id: 1, name: 'LimingjieDesktop', description: '桌面总控',
-  repository_path: 'D:/Project/LimingjieDesktop', owner_id: 1, reviewer_id: 2, created_at: 1,
+const owner: User = { id: 1, username: 'owner', role: 'user' }
+const viewer: User = { id: 2, username: 'reader', role: 'user' }
+const admin: User = { id: 3, username: 'admin', role: 'admin' }
+const second: User = { id: 4, username: 'collaborator', role: 'reviewer' }
+const project: Project = {
+  id: 1, owner_id: owner.id, reviewer_id: null, created_at: 1,
+  name: '样例仓库', repository_path: 'D:/example/repository', description: '接口和后台任务', member_count: 2,
 }
-const sha = 'a'.repeat(40)
-const sha2 = 'b'.repeat(40)
-const commit1 = { sha, short_sha: 'aaaaaaa', author: 'dev', date: '2026-11-06', subject: 'Adjust account sync order' }
-const commit2 = { sha: sha2, short_sha: 'bbbbbbb', author: 'dev', date: '2026-11-01', subject: 'Init coordinator' }
-
-const sampleOverview: RepoOverview = {
-  repoName: 'LimingjieDesktop',
-  revision: sha,
-  commit: sha,
-  language: 'kotlin',
-  sourceMode: 'heuristic',
-  modelName: '',
-  headline: '连接外部设备抓图并通过画面识别自动执行操作的桌面总控系统。',
-  narrative: '由桌面总控、设备操控、视觉识别与核心业务账本协同运转。',
-  roles: [
-    {
-      id: 'app', title: '桌面界面与总控中枢', subtitle: '统筹账号准备与任务启停',
-      plainHow: '由桌面入口统一装配调度各子模块。', fileCount: 40, lineCount: 9800,
-      anchors: [{ path: 'desktop/app/src/main/kotlin/Main.kt', line: 10, end: 25, label: '总控入口' }],
-    },
-    {
-      id: 'device', title: '设备手脚：抓图与触控', subtitle: '连接设备抓图并发送点击',
-      plainHow: '通过底层命令采集屏幕画面。', fileCount: 25, lineCount: 4200,
-      anchors: [{ path: 'desktop/device/Adb.kt', line: 1, end: 15, label: '设备连接' }],
-    },
-  ],
-  roleFlows: [
-    { from: 'app', to: 'device', action: '下发抓图与点击指令', detail: '总控调度设备执行动作' },
-  ],
-  storylines: [
-    {
-      id: 'story-1', title: '启动前准备共享账号', when: '选定账号时', outcome: '档案与凭据就绪',
-      steps: [
-        {
-          stepNo: 1, what: '同步账号档案到本地账本', why: '保证记录完整',
-          howPlain: '在事务中写入本地数据库记录。', moduleId: 'app',
-          anchors: [{ path: 'desktop/app/src/main/kotlin/Main.kt', line: 12, end: 20, label: '账号同步步骤' }],
-        },
-      ],
-    },
-    {
-      id: 'story-2', title: '画面识别主循环', when: '任务启动后', outcome: '推进界面操作',
-      steps: [
-        {
-          stepNo: 1, what: '抓取画面并判读当前页面', why: '识别状态',
-          howPlain: '调用视觉模块识别坐标。', moduleId: 'device',
-          anchors: [{ path: 'desktop/device/Adb.kt', line: 5, end: 12, label: '抓图步骤' }],
-        },
-      ],
-    },
-  ],
-  dataCards: [
-    {
-      id: 'ent-1', plainName: '账号档案表', rawName: 'accounts',
-      purpose: '保存登记账号基础信息', fieldCount: 8, relations: ['被自动运行记录引用'],
-      anchors: [{ path: 'desktop/shared/Account.kt', line: 1, end: 18, label: 'accounts' }],
-    },
-  ],
-  hotspots: [
-    {
-      id: 'hp-1', title: '进入后界面分派逻辑高度集中',
-      whyHard: '超过 900 行且多分支。',
-      splitIdea: '按不同页面拆分为独立处理器。',
-      severity: 'high', metrics: '908 行 · 149 分支', moduleId: 'app',
-      anchors: [{ path: 'desktop/app/src/main/kotlin/Main.kt', line: 15, end: 30, label: '复杂分支' }],
-    },
-  ],
-  stats: { files: 290, lines: 64616, functions: 2540, classes: 1249, testFiles: 222, parseErrorFiles: 0 },
-}
-
-const sampleAnalysisDetail: AnalysisDetail = {
-  id: 10,
-  project_id: 1,
-  created_by: 1,
-  task_type: 'commit_compare',
-  title: '审阅账号同步顺序调整',
-  user_prompt: '将数据库投影移到凭据更新之前',
-  raw_log: '',
-  base_ref: sha2,
-  head_ref: 'WORKTREE',
-  base_sha: sha2,
-  head_sha: 'WORKTREE',
-  status: 'completed',
-  llm_status: 'not_requested',
-  headline: '调整了桌面总控中的账号准备执行顺序。',
-  diagnostics: { changedFileCount: 1, changedFlowCount: 1, impactCount: 1, parseErrorFiles: 0 },
-  review_count: 0,
-  latest_verdict: null,
-  created_at: 100,
+const init = 'b'.repeat(40)
+const head = topology.commit
+const file = { path: appPath, status: 'modified' as const, additions: 1, deletions: 1, diff: '@@ -2 +2 @@\n-old()\n+new()\n' }
+const commit = { sha: head, short_sha: head.slice(0, 7), author: owner.username, date: '2026-11-15', subject: '修正入口校验' }
+const commitDetail = { ...commit, email: 'owner@example.test', body: '补齐输入校验', parents: [init], files: [file], stats: { files: 1, additions: 1, deletions: 1 } }
+const diagnostics = { changedFileCount: 1, changedFlowCount: 0, impactCount: 1, parseErrorFiles: 0 }
+const detail: AnalysisDetail = {
+  id: 12, project_id: 1, created_by: 1, title: '检查入口改动', task_type: 'pull_request', user_prompt: '', raw_log: '',
+  base_ref: 'main', base_sha: init, head_ref: 'feature', head_sha: head, status: 'completed', llm_status: 'not_requested',
+  headline: '入口校验改动', diagnostics, review_count: 0, latest_verdict: null, created_at: 10, reviews: [],
   result: {
-    baseSha: sha2,
-    headSha: 'WORKTREE',
-    headCommit: sha,
-    language: 'kotlin',
-    plainSummary: {
-      mode: 'heuristic',
-      model: '',
-      headline: '调整了桌面总控中的账号准备执行顺序。',
-      beforeVsAfter: '先同步档案再更新凭据。',
-      riskPoints: [
-        {
-          title: '核对中途取消状态一致性',
-          detail: '确认投影成功后若取消操作可重试。',
-          anchors: [{ path: 'desktop/app/src/main/kotlin/Main.kt', line: 12, end: 22, label: '顺序调整处' }],
-        },
-      ],
-      testSuggestions: ['SharedDataIntegrationTest'],
-    },
-    flowComparisons: [
-      {
-        id: 'fc-1', plainTitle: '准备共享账号流程', symbolName: 'prepareSharedAccount',
-        moduleId: 'app', status: 'modified', path: 'desktop/app/src/main/kotlin/Main.kt',
-        beforeSteps: [{
-          stepNo: 1, what: '旧版先更新凭据', why: '原顺序', howPlain: '旧实现',
-          moduleId: 'app', changeTag: 'modified',
-          anchors: [{ path: 'desktop/app/src/main/kotlin/Main.kt', line: 10, end: 15, label: '旧步骤' }],
-        }],
-        afterSteps: [{
-          stepNo: 1, what: '新版先同步本地档案', why: '新顺序', howPlain: '新实现',
-          moduleId: 'app', changeTag: 'modified',
-          anchors: [{ path: 'desktop/app/src/main/kotlin/Main.kt', line: 12, end: 18, label: '新步骤' }],
-        }],
-      },
-    ],
-    impactRadius: [
-      {
-        id: 'imp-1', plainName: '启动自动任务环节', symbolName: 'startAutoRun',
-        moduleId: 'app', distance: 1, alsoChanged: false,
-        chain: 'prepareSharedAccount → startAutoRun',
-        reason: '直接调用了被改逻辑。',
-        anchor: { path: 'desktop/app/src/main/kotlin/Main.kt', line: 40, end: 55, label: 'startAutoRun' },
-      },
-    ],
-    fileChanges: [
-      { path: 'desktop/app/src/main/kotlin/Main.kt', status: 'modified', additions: 5, deletions: 4, diff: '@@ -10,2 +10,2 @@\n-old\n+new' },
-    ],
-    diagnostics: { changedFileCount: 1, changedFlowCount: 1, impactCount: 1, parseErrorFiles: 0 },
+    baseSha: init, headSha: head, headCommit: head, language: 'python', diagnostics,
+    plainSummary: { mode: 'heuristic', model: '', headline: '入口校验改动', beforeVsAfter: '补充判断', riskPoints: [], testSuggestions: [] },
+    flowComparisons: [], impactRadius: [], fileChanges: [file],
   },
-  reviews: [],
 }
-
-const sampleCommitDetail: CommitDetail = {
-  sha, short_sha: 'aaaaaaa', author: 'dev', email: 'dev@test', date: '2026-11-06 12:00:00',
-  parents: [sha2], subject: 'Adjust account sync order', body: 'Detailed body',
-  files: [{ path: 'desktop/app/src/main/kotlin/Main.kt', status: 'modified', additions: 4, deletions: 2, diff: '@@ -1,2 +1,2 @@\n-old\n+new' }],
-  stats: { files: 1, additions: 4, deletions: 2 },
-}
-
-let actor: typeof developer | typeof reviewer | null
-let savedProjects: typeof baseProject[]
-let savedNotes: MaintenanceNote[]
-let savedAnalyses: AnalysisSummary[]
-let currentDetail: AnalysisDetail
-let gitSt: GitStatus
-let llmCfg: LlmSettings
+let actor: User | null
+let mode: 'local' | 'server'
+let projects: Project[]
+let notes: MaintenanceNote[]
+let analyses: AnalysisDetail[]
+let git: GitStatus
 let wrapper: VueWrapper | undefined
+let chats: Map<string, ChatThreadDetail[]>
+let nextChatId: number
+let nextMessageId: number
 
-async function handler(path: string, method = 'GET', body?: any): Promise<unknown> {
+function chatSummary({ messages, ...thread }: ChatThreadDetail): ChatThreadSummary {
+  return { ...thread, message_count: messages.length }
+}
+
+function chatRoutes(repoId: number, route: string, method: string, body: Record<string, unknown>) {
+  const key = `${actor!.id}:${repoId}`
+  const threads = chats.get(key) ?? []
+  function newThread(title: string): ChatThreadDetail {
+    const id = nextChatId++
+    return { id, project_id: repoId, title, created_at: id, updated_at: id, message_count: 0, messages: [] }
+  }
+  if (route === 'chats' && method === 'GET') return { threads: threads.map(chatSummary), active_thread: threads[0] ?? null }
+  if (route === 'chats' && method === 'POST') {
+    const thread = newThread(String(body.title ?? '新对话'))
+    chats.set(key, [thread, ...threads])
+    return thread
+  }
+  if (route === 'chats/messages' && method === 'POST') {
+    const { thread_id, question, target_label, target_path, target_line, revision } = body as unknown as SendChatMessagePayload
+    const thread = thread_id ? threads.find(item => item.id === thread_id) : newThread(question)
+    if (!thread) throw new ApiError(404, '对话不存在')
+    const user_message: ChatMessageItem = {
+      id: nextMessageId++, thread_id: thread.id, role: 'user', content: question,
+      meta: { targetLabel: target_label, targetPath: target_path, targetLine: target_line, revision }, created_at: 1,
+    }
+    const assistant_message: ChatMessageItem = {
+      id: nextMessageId++, thread_id: thread.id, role: 'assistant', content: '该组件负责解析请求。',
+      meta: { keyPoints: ['入口参数'], anchors: [anchor], revision }, created_at: 1,
+    }
+    const updated = {
+      ...thread, title: thread.title === '新对话' ? question : thread.title,
+      messages: [...thread.messages, user_message, assistant_message],
+    }
+    updated.message_count = updated.messages.length
+    chats.set(key, [updated, ...threads.filter(item => item.id !== thread.id)])
+    return { thread: chatSummary(updated), user_message, assistant_message }
+  }
+  const id = Number(route.split('/')[1])
+  const target = threads.find(thread => thread.id === id)
+  if (!target) throw new ApiError(404, '对话不存在')
+  if (method === 'DELETE') { chats.set(key, threads.filter(thread => thread.id !== id)); return undefined }
+  return target
+}
+
+async function handler(path: string, method = 'GET', payload?: unknown): Promise<unknown> {
+  const body = payload as Record<string, unknown>
   if (path === '/auth/me') {
-    if (!actor) throw new ApiError(401, '请登录')
+    if (!actor) throw new ApiError(401, '请先登录')
     return actor
   }
-  if (path === '/auth/login') { actor = developer; return developer }
-  if (path === '/auth/logout') { actor = null; return undefined }
-  if (path === '/reviewers') return [reviewer]
-  if (path === '/config') return { repository_roots: ['D:/Project'] }
-  if (path === '/settings/llm' && method === 'GET') return llmCfg
-  if (path === '/settings/llm' && method === 'PUT') {
-    llmCfg = {
-      ...llmCfg, provider: body.provider, base_url: body.base_url, model: body.model,
-      configured: body.clear_key ? false : Boolean(body.api_key || llmCfg.configured),
-      masked_key: body.clear_key ? '' : 'sk-1••••9999',
-    }
-    return llmCfg
+  if (path === '/auth/login') {
+    if (body.password !== 'good-password') throw new ApiError(401, '登录失败')
+    return actor = owner
   }
-  if (path === '/settings/llm/test') return { ok: true, model: body.model, latency_ms: 95, reply: 'OK' }
+  if (path === '/auth/logout') { actor = null; return undefined }
+  if (path === '/dev/accounts') {
+    if (mode === 'server') throw new ApiError(404, '接口不存在')
+    return [owner, viewer, admin, second]
+  }
+  if (path === '/dev/switch-user') {
+    const next = [owner, viewer, admin, second].find(person => person.id === body.user_id)
+    if (!next) throw new ApiError(404, '账号不存在')
+    return actor = next
+  }
+  if (path === '/config') {
+    if (actor?.role === 'reviewer') throw new ApiError(403, '研发用户专用')
+    return { mode, repository_roots: mode === 'local' ? ['D:/example'] : [], can_create_projects: mode === 'local' }
+  }
+  if (path === '/ai/status') return { configured: false, model: '', can_configure: actor?.id === owner.id || actor?.role === 'admin' }
+  if (path === '/settings/llm') return { provider: 'openai_compatible', base_url: 'https://example.test', model: 'test-model', configured: false, masked_key: '', presets: [] }
+  if (path === '/admin/project-setup') return { enabled: true, developers: [owner], reviewers: [second], repository_roots: ['/repositories'], projects: [] }
+  if (path.startsWith('/users/assignable')) return [owner, viewer, admin, second]
+  if (path === '/admin/users') return { users: [{ ...owner, memberships: [{ project_id: 1, project_name: project.name, access_level: 'maintainer' }] }] }
   if (path === '/projects' && method === 'POST') {
-    const created = { ...baseProject, name: body.name, description: body.description, repository_path: body.repository_path, reviewer_id: body.reviewer_id }
-    savedProjects = [created]
+    const created = { ...project, id: 2, name: body.name as string, owner_id: body.owner_id ?? actor?.id, repository_path: body.repository_path as string, my_access: 'maintainer' } as Project
+    projects = [created]
     return created
   }
   if (path === '/projects/1' && method === 'PATCH') {
-    savedProjects[0] = { ...savedProjects[0], name: body.name, description: body.description, reviewer_id: body.reviewer_id }
-    return savedProjects[0]
+    const updated = { ...project, ...body, my_access: 'maintainer' as const }
+    projects = [updated]
+    return updated
   }
-  if (path === '/projects') return savedProjects
-  if (path === '/projects/1/refs') {
-    return {
-      current_branch: 'main', head_sha: sha,
-      branches: [{ name: 'main', sha, short_sha: 'aaaaaaa', date: '2026-11-06', subject: 'Adjust', current: true }],
-      tags: [{ name: 'v1.0', short_sha: 'bbbbbbb', date: '2026-11-01' }],
-    }
+  if (path === '/projects') return projects.map(item => ({
+    ...item, my_access: actor?.id === viewer.id ? 'viewer' : actor?.id === second.id ? 'collaborator' : item.my_access ?? 'maintainer',
+  }))
+  const [, repoId, route = ''] = /^\/projects\/(\d+)\/(.+)$/.exec(path) ?? []
+  if (route === 'refs') return { current_branch: 'feature', head_sha: head, branches: [
+    { name: 'main', sha: init, short_sha: 'bbbbbbb', date: '', subject: '', current: false },
+    { name: 'feature', sha: head, short_sha: 'aaaaaaa', date: '', subject: '', current: true },
+  ], tags: [] }
+  if (route === 'members') return [
+    { ...owner, access_level: 'maintainer', is_owner: true },
+    { ...viewer, access_level: 'viewer', is_owner: false },
+  ]
+  if (route === 'git/status') return git
+  if (route.startsWith('git/diff?')) return { diff: file.diff }
+  if (route === 'git/branches') return { name: body.name }
+  if (route === 'git/stage') { git = { ...git, staged: git.unstaged, unstaged: [] }; return git }
+  if (route === 'git/unstage') { git = { ...git, unstaged: git.staged, staged: [] }; return git }
+  if (route === 'git/commit') { git = { ...git, staged: [], clean: true }; return commitDetail }
+  if (route.startsWith('commits?')) return { revision: head, total: 22, commits: [commit] }
+  if (route.startsWith('commits/')) return commitDetail
+  if (route.startsWith('topology?')) return topology
+  if (route.startsWith('files?')) return { revision: head, truncated: false, files: [appPath, workerPath, 'README.md'].map(p => ({ path: p, oid: p })) }
+  if (route.startsWith('source?')) {
+    const path = new URLSearchParams(route.split('?')[1]).get('file')
+    if (path === 'README.md') return { path, revision: head, content: '# 仓库说明\n[入口代码](src/api/main.py#L2)' }
+    return { path, revision: head, content: 'def route():\n    return "<img src=x>"\n' }
   }
-  if (path === '/projects/1/git/status') return gitSt
-  if (path.startsWith('/projects/1/git/diff')) return { path: 'Main.kt', staged: false, diff: '@@ -1,2 +1,2 @@\n-oldLine\n+newLine' }
-  if (path === '/projects/1/git/stage') {
-    gitSt = { ...gitSt, staged: [...gitSt.unstaged], unstaged: [], untracked: [] }
-    return gitSt
+  if (route === 'chats' || route.startsWith('chats/')) return chatRoutes(Number(repoId), route, method, body)
+  if (route === 'notes' && method === 'POST') {
+    const created = { ...lineNote, ...body, id: notes.length + 10 } as MaintenanceNote
+    notes = [created, ...notes]
+    return created
   }
-  if (path === '/projects/1/git/unstage') {
-    gitSt = { ...gitSt, unstaged: [...gitSt.staged], staged: [] }
-    return gitSt
+  if (route === 'notes') return notes
+  if (route.startsWith('notes/') && method === 'PATCH') {
+    notes = notes.map(note => note.id === Number(route.split('/')[1]) ? { ...note, resolved: Boolean(body.resolved) } : note)
+    return notes[0]
   }
-  if (path === '/projects/1/git/commit') {
-    gitSt = { ...gitSt, clean: true, staged: [], unstaged: [], untracked: [] }
-    return sampleCommitDetail
-  }
-  if (path.startsWith('/projects/1/commits/')) return sampleCommitDetail
-  if (path.includes('/commits')) return { revision: sha, total: 25, commits: [commit1, commit2] }
-  if (path.includes('/files')) {
-    return {
-      revision: sha, truncated: false,
-      files: [
-        { path: 'README.md', oid: sha },
-        { path: 'desktop/app/src/main/kotlin/Main.kt', oid: sha },
-        { path: 'desktop/device/Adb.kt', oid: sha },
-      ],
-    }
-  }
-  if (path.includes('/source')) {
-    const isReadme = path.includes('README.md')
-    return {
-      revision: sha,
-      path: isReadme ? 'README.md' : 'desktop/app/src/main/kotlin/Main.kt',
-      content: isReadme ? '# Limingjie Repo\nClean local Git hub' : 'line1\n<script>unsafe</script>\n'.repeat(12),
-    }
-  }
-  if (path.includes('/overview/generate')) {
-    return { ...sampleOverview, sourceMode: 'llm', modelName: llmCfg.model, headline: 'AI 重新提炼后的架构摘要' }
-  }
-  if (path.includes('/overview')) return sampleOverview
-  if (path === '/projects/1/notes' && method === 'GET') return savedNotes
-  if (path === '/projects/1/notes' && method === 'POST') {
-    const note: MaintenanceNote = {
-      id: savedNotes.length + 1, project_id: 1, author_id: 1, author_username: actor?.username || 'dev',
-      target_type: body.target_type, target_key: body.target_key, target_label: body.target_label,
-      kind: body.kind, title: body.title, content: body.content, resolved: false, created_at: 10,
-    }
-    savedNotes = [note, ...savedNotes]
-    return note
-  }
-  if (path.startsWith('/projects/1/notes/') && method === 'PATCH') {
-    const id = Number(path.split('/').pop())
-    savedNotes = savedNotes.map(n => n.id === id ? { ...n, resolved: body.resolved } : n)
-    return savedNotes.find(n => n.id === id)
-  }
-  if (path.startsWith('/projects/1/notes/') && method === 'DELETE') {
-    const id = Number(path.split('/').pop())
-    savedNotes = savedNotes.filter(n => n.id !== id)
+  if (route.startsWith('notes/') && method === 'DELETE') {
+    notes = notes.filter(note => note.id !== Number(route.split('/')[1]))
     return undefined
   }
-  if (path === '/projects/1/ask') {
-    return {
-      mode: llmCfg.configured ? 'llm' : 'heuristic',
-      model: llmCfg.model,
-      answer: `关于「${body.question}」的结论。`,
-      keyPoints: ['总控调度触发'],
-      anchors: [{ path: 'desktop/app/src/main/kotlin/Main.kt', line: 12, end: 18, label: '同步入口' }],
-    }
+  if (route === 'analyses' && method === 'POST') {
+    const created = { ...detail, ...body, id: 20, ...(body.task_type === 'commit_compare' ? { head_sha: 'WORKTREE' } : {}) } as AnalysisDetail
+    analyses = [created, ...analyses]
+    return created
   }
-  if (path === '/projects/1/analyses' && method === 'GET') return savedAnalyses
-  if (path === '/projects/1/analyses' && method === 'POST') {
-    currentDetail = { ...sampleAnalysisDetail, title: body.title, task_type: body.task_type }
-    savedAnalyses = [currentDetail]
-    return currentDetail
-  }
-  if (path === '/projects/1/analyses/10/explain') {
-    currentDetail = {
-      ...currentDetail, llm_status: 'generated',
-      result: { ...currentDetail.result, plainSummary: { ...currentDetail.result.plainSummary, mode: 'llm', model: llmCfg.model, headline: 'AI 深度审阅摘要' } },
-    }
-    return currentDetail
-  }
-  if (path === '/projects/1/analyses/10/reviews' && method === 'POST') {
-    const rec = {
-      id: 1, task_id: 10, author_id: 2, author_username: 'review',
-      verdict: body.verdict, comment: body.comment, test_status: body.test_status, test_notes: body.test_notes, created_at: 200,
-    }
-    currentDetail = { ...currentDetail, review_count: 1, latest_verdict: body.verdict, reviews: [rec] }
-    savedAnalyses = [{ ...currentDetail }]
-    return rec
-  }
-  if (path === '/projects/1/analyses/10') return currentDetail
-  throw new Error(`Unexpected route: ${method} ${path}`)
+  if (route === 'analyses') return analyses
+  if (/^analyses\/\d+$/.test(route)) return analyses.find(item => item.id === Number(route.split('/')[1]))
+  throw new Error(`未配置模拟接口 ${method} ${path}`)
 }
+
+beforeEach(() => {
+  window.history.replaceState(null, '', '/')
+  actor = owner; mode = 'local'; projects = [project]; notes = [lineNote]; analyses = [detail]
+  chats = new Map(); nextChatId = 10; nextMessageId = 100
+  localStorage.clear()
+  git = { branch: 'feature', head_sha: head, clean: false, staged: [], unstaged: [{ path: appPath, status: 'modified' }], untracked: [] }
+  mockApi.mockReset().mockImplementation(handler as typeof api)
+})
+
+afterEach(() => {
+  wrapper?.unmount(); wrapper = undefined
+  localStorage.clear(); delete document.documentElement.dataset.theme
+  vi.restoreAllMocks(); vi.unstubAllGlobals()
+})
 
 async function render() {
   wrapper = mount(App)
@@ -311,204 +201,471 @@ async function render() {
   return wrapper
 }
 
-function button(text: string) {
-  const found = wrapper!.findAll('button').find(b => b.text().includes(text))
-  if (!found) throw new Error(`Button not found: ${text}`)
-  return found
+function button(name: string, within = '') {
+  const root = within ? wrapper!.get(within) : wrapper!
+  const item = root.findAll('button').find(item => item.text() === name)
+  expect(item, `找不到按钮 ${name}`).toBeDefined()
+  return item!
 }
 
-beforeEach(() => {
-  actor = null
-  savedProjects = [{ ...baseProject }]
-  savedNotes = [{
-    id: 1, project_id: 1, author_id: 1, author_username: 'dev',
-    target_type: 'module', target_key: 'app', target_label: '桌面界面与总控中枢',
-    kind: 'pitfall', title: '跨事务状态注意', content: '取消任务检查会话清理', resolved: false, created_at: 1,
-  }]
-  currentDetail = structuredClone(sampleAnalysisDetail)
-  savedAnalyses = [currentDetail]
-  gitSt = {
-    branch: 'main', head_sha: sha, clean: false,
-    staged: [], unstaged: [{ path: 'desktop/app/src/main/kotlin/Main.kt', status: 'modified' }], untracked: [],
-  }
-  llmCfg = {
-    provider: 'openai_compatible', base_url: 'https://api.deepseek.com/v1', model: 'deepseek-chat',
-    configured: false, masked_key: '',
-    presets: [{ id: 'deepseek', label: 'DeepSeek', provider: 'openai_compatible', base_url: 'https://api.deepseek.com/v1', model: 'deepseek-chat' }],
-  }
-  mockApi.mockReset()
-  mockApi.mockImplementation(handler as typeof api)
+it('从默认拓扑逐层下钻，并在数据模型和可筛选的业务流程之间切换', async () => {
+  const app = await render()
+  expect(app.get('.repo-tabs .active').text()).toBe('架构拓扑')
+  expect(mockApi).toHaveBeenCalledWith('/projects/1/topology?revision=HEAD')
+  expect(app.get('[data-id=app]').text()).toContain('⚠ 1 处批注')
+  expect(app.get('[data-id=app] .topology-card').classes()).toContain('tone-ui')
+  expect(app.text()).not.toContain('26 处批注')
+  await app.get('[data-id=app] .topology-drill').trigger('click')
+  expect(app.get('[data-id="app/routes"]').text()).toContain('⚠ 1 处批注')
+  await app.get('[data-id="app/routes"] .topology-card').trigger('dblclick')
+  expect(app.get('[aria-label=拓扑层级]').text()).toContain('请求路由')
+  expect(button('↓ 跳转下方流程').exists()).toBe(true)
+  await button('← 返回上一级').trigger('click')
+  expect(app.find('[data-id="app/routes"]').exists()).toBe(true)
+  await app.get('[data-id="app/routes"] .topology-drill').trigger('click')
+  await button('入口组件').trigger('click')
+  await button('当前详情').trigger('click')
+  expect(app.get('.inspector-drawer').text()).toContain(appPath)
+  await button('解析请求参数').trigger('click')
+  expect(button('当前详情').attributes('aria-pressed')).toBe('true')
+  await button('对话问答').trigger('click')
+  await app.get('.prompt-chips button').trigger('click')
+  await flushPromises()
+  expect(app.get('.qa-answer').text()).toContain('该组件负责解析请求')
+  expect(mockApi).toHaveBeenCalledWith('/projects/1/chats/messages', 'POST', expect.objectContaining({ target_path: appPath, target_line: 2 }))
+  await button('宏观业务流程').trigger('click')
+  expect(app.get('select[aria-label=按子域筛选]').element.value).toBe('app/routes')
+  expect(app.get('option[value="app/routes"]').text()).toBe('接口服务 · 请求路由')
+  await app.get('select[aria-label=按子域筛选]').setValue('ops/jobs')
+  expect(app.text()).toContain('当前范围没有可展示的流程')
+  await app.get('select[aria-label=按子域筛选]').setValue('')
+  expect(app.text()).toContain('返回处理结果')
+  await button('数据模型拓扑').trigger('click')
+  expect(app.text()).toContain('owner_id → id')
+  expect(app.text()).toContain('id · 主键')
+  expect(app.get('[data-id=task] .topology-card').classes()).toContain('tone-data')
+  await button('任务表').trigger('click')
+  expect(app.get('.inspector-drawer h3').text()).toBe('任务表')
+  await button('分层架构拓扑').trigger('click')
+  await button('全仓全景').trigger('click')
+  expect(app.text()).toContain('后台任务')
 })
 
-afterEach(() => wrapper?.unmount())
-
-it('logs in, browses GitHub-style compact directory tree, README, and XSS-safe code viewer', async () => {
-  await render()
-  await wrapper!.get('input[name=username]').setValue('dev')
-  await wrapper!.get('input[name=password]').setValue('password')
-  await wrapper!.get('form').trigger('submit')
+it('按源码行定位、创建、解决、重新打开和删除批注，实时更新拓扑徽标', async () => {
+  const app = await render()
+  await button('代码仓库').trigger('click')
   await flushPromises()
-
-  expect(wrapper!.text()).toContain('LimingjieDesktop')
-  expect(wrapper!.text()).toContain('Clean local Git hub')
-  expect(wrapper!.text()).toContain('1 处未提交变更')
-
-  // Navigate into folder with automatic single-child path folding
-  await button('desktop').trigger('click')
-  expect(wrapper!.text()).toContain('app/src/main/kotlin')
-  await button('app/src/main/kotlin').trigger('click')
-  await button('Main.kt').trigger('click')
+  expect(app.get('.readme-markdown').text()).toContain('仓库说明')
+  expect(app.findAll('.tree-row').map(row => row.text())).toContain('src')
+  await app.get('input[name=fileSearch]').setValue('main.py')
+  expect(app.findAll('.tree-row').map(row => row.text())).toEqual([appPath])
+  await button(appPath).trigger('click')
   await flushPromises()
-
-  expect(wrapper!.get('pre').text()).toContain('<script>unsafe</script>')
-  expect(wrapper!.find('pre script').exists()).toBe(false)
-  await button('返回目录').trigger('click')
-
-  // Quick file search
-  await wrapper!.get('input[name=fileSearch]').setValue('Adb')
-  expect(wrapper!.text()).toContain('desktop/device/Adb.kt')
-
-  await button('退出').trigger('click')
+  expect(app.find('.code-cell img').exists()).toBe(false)
+  expect(app.get('[aria-label="查看第 2 行的 1 处批注"]').text()).toBe('1')
+  await app.get('[aria-label="标注第 2 行"]').trigger('click')
+  await button('问题批注 (1)').trigger('click')
+  await button('+ 新建批注').trigger('click')
+  await app.get('[name=noteKind]').setValue('refactor')
+  await app.get('[name=noteTitle]').setValue('整理入口分支')
+  await app.get('[name=noteContent]').setValue('提取公共条件')
+  await app.get('form[aria-label=新建批注]').trigger('submit')
   await flushPromises()
-  expect(wrapper!.text()).toContain('登录本地代码工作台')
+  expect(mockApi).toHaveBeenCalledWith('/projects/1/notes', 'POST', expect.objectContaining({
+    kind: 'refactor', target_type: 'line', file_path: appPath, line_number: 2, task_id: null,
+  }))
+  expect(app.get('[aria-label="查看第 2 行的 2 处批注"]').text()).toBe('2')
+  await button(`${appPath}:L2`, '.drawer-note').trigger('click')
+  await flushPromises()
+  expect(app.get('.code-line-row.highlighted .gutter-ln').text()).toBe('2')
+  await button('架构拓扑').trigger('click')
+  await flushPromises()
+  expect(app.get('[data-id=app]').text()).toContain('⚠ 2 处批注')
+  await app.get('.nav-right button').trigger('click')
+  expect(app.get('.inspector-drawer').text()).toContain('全仓问答与批注')
+  await button('标记已解决', '.drawer-note').trigger('click')
+  await flushPromises()
+  expect(app.get('[data-id=app]').text()).toContain('⚠ 1 处批注')
+  await app.get('.drawer-body input[type=checkbox]').setValue(false)
+  await button('重新打开', '.drawer-note').trigger('click')
+  await flushPromises()
+  expect(app.get('[data-id=app]').text()).toContain('⚠ 2 处批注')
+  await button('删除', '.drawer-note').trigger('click')
+  await flushPromises()
+  expect(app.get('[data-id=app]').text()).toContain('⚠ 1 处批注')
 })
 
-it('operates local Git workspace: diffs, stages, commits, and inspects commit history', async () => {
-  actor = developer
-  await render()
+it('按模块别名、子域和流程路径归集批注，并排除已解决的记录', async () => {
+  notes = [
+    { ...lineNote, id: 2, target_type: 'module', target_key: 'api', file_path: null },
+    { ...lineNote, id: 3, target_type: 'submodule', target_key: 'app/routes', file_path: null },
+    { ...lineNote, id: 4, target_type: 'flow', target_key: topology.l3['app/routes'].macroFlows[0].id, file_path: null },
+    { ...lineNote, id: 5, resolved: true },
+  ]
+  const app = await render()
+  expect(app.get('[data-id=app]').text()).toContain('⚠ 3 处批注')
+  expect(app.get('[data-id=ops]').text()).not.toContain('处批注')
+  await app.get('[data-id=app] .topology-drill').trigger('click')
+  expect(app.get('[data-id="app/routes"]').text()).toContain('⚠ 2 处批注')
+  await app.get('[data-id="app/routes"] .topology-drill').trigger('click')
+  expect(app.get(`[data-id="${appPath}"]`).text()).toContain('⚠ 1 处批注')
+})
 
-  await button('1 处未提交变更').trigger('click')
+it('全仓抽屉中的审阅批注可以定位已删除文件的旧版源码', async () => {
+  notes = [{ ...lineNote, task_id: detail.id }]
+  analyses = [{ ...detail, result: { ...detail.result, fileChanges: [{ ...file, status: 'deleted' }] } }]
+  const app = await render()
+  await app.get('.nav-right button').trigger('click')
+  await button('问题批注 (1)').trigger('click')
+  await button(`${appPath}:L2`, '.drawer-note').trigger('click')
   await flushPromises()
-  expect(wrapper!.text()).toContain('+newLine')
+  expect(mockApi).toHaveBeenCalledWith('/projects/1/analyses/12')
+  expect(mockApi).toHaveBeenCalledWith(`/projects/1/files?revision=${init}&limit=3500`)
+  expect(app.get('.code-line-row.highlighted .gutter-ln').text()).toBe('2')
+})
 
-  // Stage all, write commit message, and commit
+it('本地切换账号后刷新权限，同一仓库保留视图并限制仅浏览用户', async () => {
+  const app = await render()
+  await button('仓库成员').trigger('click')
+  await flushPromises()
+  expect(app.text()).toContain('仓库成员权限')
+  expect(app.text()).not.toContain('全局用户管理')
+  await app.get('[aria-label=关闭成员与权限]').trigger('click')
+  const select = app.get('select[aria-label=快速切换账号]')
+  await button('提交与分支').trigger('click')
+  await flushPromises()
+  expect(app.text()).toContain('全部暂存')
+  await select.setValue(viewer.id)
+  await flushPromises()
+  expect(mockApi).toHaveBeenCalledWith('/dev/switch-user', 'POST', { user_id: viewer.id })
+  expect(mockApi.mock.calls.filter(([path]) => path === '/ai/status')).toHaveLength(2)
+  expect(app.get('.repo-tabs .active').text()).toBe('提交与分支')
+  expect(app.find('.git-commit-box').exists()).toBe(false)
+  expect(app.text()).not.toMatch(/全部暂存|新建功能分支|仓库成员|预览工作区拓扑影响/)
+  await app.get('.nav-right button').trigger('click')
+  await button('问题批注 (1)').trigger('click')
+  expect(app.get('.inspector-drawer').text()).toContain('校验遗漏')
+  expect(app.get('.inspector-drawer').text()).not.toMatch(/新建批注|标记已解决|删除/)
+  await button('代码仓库').trigger('click')
+  await flushPromises()
+  await app.get('input[name=fileSearch]').setValue('main.py')
+  await button(appPath).trigger('click')
+  await flushPromises()
+  expect(app.find('[aria-label="标注第 2 行"]').exists()).toBe(false)
+  expect(app.find('[aria-label="查看第 2 行的 1 处批注"]').exists()).toBe(true)
+})
+
+it('从工作区打开预审草稿，提交 HEAD → WORKTREE 后进入合并请求详情', async () => {
+  const app = await render()
+  await button('提交与分支').trigger('click')
+  await flushPromises()
+  await button('预览工作区拓扑影响 →').trigger('click')
+  await flushPromises()
+  expect(app.get('.pr-form').text()).toContain('HEAD→ 待审版本 WORKTREE')
+  expect(mockApi.mock.calls.some(([path, method]) => path.endsWith('/analyses') && method === 'POST')).toBe(false)
+  await app.get('.pr-form').trigger('submit')
+  await flushPromises()
+  expect(mockApi).toHaveBeenCalledWith('/projects/1/analyses', 'POST', {
+    task_type: 'commit_compare', title: '工作区变动预审', user_prompt: '', base_ref: 'HEAD', head_ref: 'WORKTREE',
+  })
+  expect(window.location.hash).toBe('#/projects/1/pulls/20')
+  expect(app.text()).toContain('入口校验改动')
+})
+
+it('成员提权后刷新仓库权限，并按实际协作者人数限制作者签署', async () => {
+  let access: 'viewer' | 'collaborator' = 'viewer'
+  mockApi.mockImplementation((async (path, method, payload) => {
+    if (path === '/projects/1/members') {
+      if (method === 'PUT') {
+        access = (payload as { access_level: typeof access }).access_level
+        return { ...viewer, access_level: access, is_owner: false }
+      }
+      return [{ ...owner, access_level: 'maintainer', is_owner: true }, { ...viewer, access_level: access, is_owner: false }]
+    }
+    return handler(path, method, payload)
+  }) as typeof api)
+  window.history.replaceState(null, '', '/#/projects/1/pulls/12')
+  const app = await render()
+  expect(app.findAll('button').some(item => item.text() === '审阅签署')).toBe(true)
+  await button('仓库成员').trigger('click')
+  await flushPromises()
+  await app.get('[aria-label="reader 的仓库权限"]').setValue('collaborator')
+  await flushPromises()
+  expect(mockApi.mock.calls.filter(([path]) => path === '/projects')).toHaveLength(2)
+  expect(app.text()).toContain('多人协作仓库需由其他协作者审阅签署')
+  expect(app.findAll('button').some(item => item.text() === '审阅签署')).toBe(false)
+})
+
+it('保留源码到提交历史、Git 写操作和从提交发起分支合并请求的流程', async () => {
+  const app = await render()
+  await button('仓库设置').trigger('click')
+  await app.get('input[name=editProjectName]').setValue('改名仓库')
+  await app.get('.edit-inline').trigger('submit')
+  await flushPromises()
+  expect(app.get('.repo-name').text()).toBe('改名仓库')
+  await button('提交与分支').trigger('click')
+  await flushPromises()
+  await button('新建功能分支').trigger('click')
+  await app.get('[name=branchName]').setValue('feature/example')
+  await app.get('.branch-tools form').trigger('submit')
+  await flushPromises()
+  expect(mockApi).toHaveBeenCalledWith('/projects/1/git/branches', 'POST', { name: 'feature/example' })
   await button('全部暂存').trigger('click')
   await flushPromises()
-  await wrapper!.get('textarea[name=commitMessage]').setValue('feat: sync account projection')
-  await wrapper!.get('.git-commit-box').trigger('submit')
+  await button('全部取消暂存').trigger('click')
   await flushPromises()
-
-  expect(wrapper!.text()).toContain('Detailed body')
-  await button('上一页').exists()
-  await button('源码').trigger('click')
+  expect(mockApi).toHaveBeenCalledWith('/projects/1/git/unstage', 'POST', { files: [], all: true })
+  await button('全部暂存').trigger('click')
   await flushPromises()
-  expect(wrapper!.text()).toContain('Main.kt')
+  await app.get('[name=commitMessage]').setValue('校验入口')
+  await app.get('.git-commit-box').trigger('submit')
+  await flushPromises()
+  expect(mockApi).toHaveBeenCalledWith('/projects/1/git/commit', 'POST', { message: '校验入口' })
+  await button('下一页').trigger('click')
+  await flushPromises()
+  expect(mockApi).toHaveBeenCalledWith('/projects/1/commits?offset=20')
+  await button('发起合并请求').trigger('click')
+  await flushPromises()
+  await app.get('.pr-form').trigger('submit')
+  await flushPromises()
+  expect(mockApi).toHaveBeenCalledWith('/projects/1/analyses', 'POST', expect.objectContaining({ task_type: 'pull_request' }))
 })
 
-it('renders SVG architecture topology, drills into inspector drawer, configures AI, and rewrites overview', async () => {
-  actor = developer
-  await render()
-
-  await button('架构导览').trigger('click')
+it('服务器管理员进入同一工作台，静默处理本地接口 404，并可接入服务器仓库', async () => {
+  mode = 'server'; actor = admin
+  window.history.replaceState(null, '', '/#/projects/1/pulls/12')
+  const app = await render()
+  expect(app.find('[aria-label=快速切换账号]').exists()).toBe(false)
+  expect(app.find('[role=alert]').exists()).toBe(false)
+  expect(app.get('.repo-name').text()).toBe(project.name)
+  expect(app.get('.pr-detail-heading h2').text()).toContain(detail.title)
+  await button('成员与权限').trigger('click')
   await flushPromises()
-  expect(wrapper!.find('svg.topology-svg').exists()).toBe(true)
-  expect(wrapper!.text()).toContain('启动前准备共享账号')
-
-  // Filter SVG node and reset
-  await wrapper!.find('g.svg-node').trigger('click')
-  await button('重置筛选').trigger('click')
-
-  // Drill into pipeline step -> ContextDrawer -> Q&A + Note + Anchor jump
-  await wrapper!.find('.pipeline-step').trigger('click')
-  await wrapper!.find('.inspector-drawer .chip-btn').trigger('click')
+  await button('全局用户管理').trigger('click')
   await flushPromises()
-  expect(wrapper!.text()).toContain('总控调度触发')
-
-  await button('+ 便签').trigger('click')
-  await wrapper!.get('input[name=noteTitle]').setValue('注意投影顺序')
-  await wrapper!.get('textarea[name=noteContent]').setValue('先写库再改会话')
-  await wrapper!.get('.inspector-drawer form').trigger('submit')
+  expect(app.get('[role=dialog]').text()).toContain('样例仓库 · 可维护')
+  await app.get('[aria-label=关闭成员与权限]').trigger('click')
+  await button('AI 模型 · 未配置').trigger('click')
   await flushPromises()
-  expect(savedNotes.length).toBe(2)
-
-  // Configure AI settings and regenerate overview
-  await button('AI 接口').trigger('click')
-  await button('DeepSeek').trigger('click')
-  await wrapper!.get('input[name=llmApiKey]').setValue('sk-1234567890')
-  await button('测试连接').trigger('click')
+  expect(app.get('[aria-label="AI 设置"]').text()).toContain('AI 模型接口')
+  await app.get('[aria-label=关闭模型设置]').trigger('click')
+  await button('+ 接入仓库').trigger('click')
   await flushPromises()
-  expect(wrapper!.text()).toContain('连接正常')
-  await wrapper!.get('.modal-panel form').trigger('submit')
+  expect(app.text()).toContain('/repositories')
+  await app.get('[name=projectName]').setValue('新仓库')
+  await app.get('[name=repositoryPath]').setValue('/repositories/new')
+  await app.get('[name=ownerId]').setValue(owner.id)
+  await app.get('.form-panel').trigger('submit')
   await flushPromises()
-  await wrapper!.get('[aria-label="关闭模型设置"]').trigger('click')
-
-  await button('AI 重新提炼').trigger('click')
-  await flushPromises()
-  expect(wrapper!.text()).toContain('AI 重新提炼后的架构摘要')
+  expect(mockApi).toHaveBeenCalledWith('/projects', 'POST', { name: '新仓库', description: '', repository_path: '/repositories/new', owner_id: owner.id })
+  expect(app.get('.repo-name').text()).toBe('新仓库')
 })
 
-it('runs impact review, AI deep review, reviewer sign-off, and maintenance Q&A/notes', async () => {
-  actor = developer
-  llmCfg.configured = true
-  await render()
-
-  // Edit project settings inline
-  await button('设置').trigger('click')
-  await wrapper!.get('input[name=editProjectName]').setValue('Limingjie Core')
-  await wrapper!.get('form.edit-inline').trigger('submit')
+it('登录失败可重试，登录后加载本地账号，退出回到登录页', async () => {
+  actor = null
+  const app = await render()
+  await app.get('[name=username]').setValue('owner')
+  await app.get('[name=password]').setValue('wrong-password')
+  await app.get('form').trigger('submit')
   await flushPromises()
-  expect(wrapper!.text()).toContain('Limingjie Core')
-
-  // Impact Review tab
-  await button('影响审阅').trigger('click')
+  expect(app.get('[role=alert]').text()).toContain('登录失败')
+  await app.get('[aria-label=关闭提示]').trigger('click')
+  await app.get('[name=password]').setValue('good-password')
+  await app.get('form').trigger('submit')
   await flushPromises()
-  await button('对比工作区').trigger('click')
-  await wrapper!.get('form.form-panel').trigger('submit')
+  expect(app.get('[aria-label=快速切换账号]').text()).toContain('reader')
+  await button('退出').trigger('click')
   await flushPromises()
-  await button('AI 深度解读').trigger('click')
-  await flushPromises()
-  expect(wrapper!.text()).toContain('AI 深度审阅摘要')
-
-  // Maintenance & Q&A tab
-  await button('问答与便签').trigger('click')
-  await flushPromises()
-  await wrapper!.find('.prompt-chips .chip-btn').trigger('click')
-  await flushPromises()
-  expect(wrapper!.text()).toContain('总控调度触发')
-
-  await button('新建').trigger('click')
-  await wrapper!.get('input[name=noteTitleMain]').setValue('拆分识别器')
-  await wrapper!.get('textarea[name=noteContentMain]').setValue('按页面拆分')
-  await wrapper!.get('form.form-panel').trigger('submit')
-  await flushPromises()
-  await button('完成').trigger('click')
-  await flushPromises()
-
-  // Reviewer sign-off flow
-  wrapper!.unmount()
-  actor = reviewer
-  await render()
-  await button('影响审阅').trigger('click')
-  await flushPromises()
-  await wrapper!.get('select[name=reviewVerdict]').setValue('approved')
-  await wrapper!.get('select[name=testStatus]').setValue('passed')
-  await wrapper!.get('input[name=reviewComment]').setValue('逻辑核对无误')
-  await wrapper!.get('input[name=testNotes]').setValue('集成测试通过')
-  await wrapper!.get('form.form-panel').trigger('submit')
-  await flushPromises()
-  expect(wrapper!.text()).toContain('逻辑核对无误')
+  expect(app.text()).toContain('登录代码审阅工作台')
 })
 
-it('handles onboarding new repo, login error alert, and 401 session expiry', async () => {
-  mockApi.mockImplementation((async (path, method, body) => {
-    if (path === '/auth/login') throw new ApiError(401, '密码错误')
-    return handler(path, method, body)
+it('首次进入加载历史，切换上下文、仓库视图和抽屉后保留消息、草稿与页签', async () => {
+  chatRoutes(1, 'chats/messages', 'POST', { question: '之前的问题', revision: init })
+  const app = await render()
+  expect(mockApi).toHaveBeenCalledWith('/projects/1/chats')
+  await app.get('.nav-right button').trigger('click')
+  expect(button('对话问答').attributes('aria-pressed')).toBe('true')
+  expect(app.get('.chat-messages').text()).toContain('之前的问题')
+  await app.get('input[name=drawerQuestion]').setValue('尚未发送的问题')
+  await button('接口服务', '.topology-canvas').trigger('click')
+  expect(app.get('.chat-context').text()).toContain('当前上下文：接口服务')
+  await button('× 切回全仓').trigger('click')
+  expect(app.find('.chat-context').exists()).toBe(false)
+  expect(app.get('.chat-messages').text()).toContain('之前的问题')
+  expect(app.get('input[name=drawerQuestion]').element.value).toBe('尚未发送的问题')
+  await button('问题批注 (1)').trigger('click')
+  await app.get('[aria-label=关闭详情抽屉]').trigger('click')
+  await button('代码仓库').trigger('click')
+  await flushPromises()
+  await app.get('.nav-right button').trigger('click')
+  expect(button('问题批注 (1)').attributes('aria-pressed')).toBe('true')
+  await button('对话问答').trigger('click')
+  expect(app.get('input[name=drawerQuestion]').element.value).toBe('尚未发送的问题')
+  expect(app.get('.chat-messages').text()).toContain('之前的问题')
+  expect(mockApi.mock.calls.filter(([path]) => path === '/projects/1/chats')).toHaveLength(1)
+  await button(`${appPath}:L2`, '.qa-answer').trigger('click')
+  await flushPromises()
+  expect(mockApi).toHaveBeenCalledWith(`/projects/1/files?revision=${init}&limit=3500`)
+  expect(app.get('.code-line-row.highlighted .gutter-ln').text()).toBe('2')
+})
+
+it('新建对话，沿用会话 ID 多轮追问，切换和删除会话后显示正确记录', async () => {
+  chatRoutes(1, 'chats/messages', 'POST', { question: '已有对话' })
+  const app = await render()
+  await button('接口服务', '.topology-canvas').trigger('click')
+  await button('+ 新建对话').trigger('click')
+  await flushPromises()
+  expect(mockApi).toHaveBeenCalledWith('/projects/1/chats', 'POST', {})
+  expect(app.findAll('.chat-message')).toHaveLength(0)
+  const picker = app.get<HTMLSelectElement>('[aria-label=选择对话]')
+  const activeId = Number(picker.element.value)
+  expect(activeId).toBe(11)
+  await app.get('input[name=drawerQuestion]').setValue('这个模块的职责是什么？')
+  await app.get('.ask-inline').trigger('submit')
+  await flushPromises()
+  expect(mockApi).toHaveBeenCalledWith('/projects/1/chats/messages', 'POST', {
+    thread_id: activeId, question: '这个模块的职责是什么？', revision: head,
+    target_path: appPath, target_line: 2, target_label: '接口服务',
+  })
+  expect(app.get('.chat-question .badge').text()).toBe('接口服务')
+  expect(app.get('.qa-answer li').text()).toBe('入口参数')
+  expect(picker.get('option:checked').text()).toBe('这个模块的职责是什么？')
+  await button('× 切回全仓').trigger('click')
+  await app.get('input[name=drawerQuestion]').setValue('全仓还有哪些模块？')
+  await app.get('.ask-inline').trigger('submit')
+  await flushPromises()
+  expect(mockApi).toHaveBeenCalledWith('/projects/1/chats/messages', 'POST', {
+    thread_id: activeId, question: '全仓还有哪些模块？', revision: 'HEAD',
+  })
+  expect(app.findAll('.chat-message')).toHaveLength(4)
+  expect(app.findAll('.chat-question').map(item => item.get('p').text())).toEqual(['这个模块的职责是什么？', '全仓还有哪些模块？'])
+  expect(app.get('input[name=drawerQuestion]').element.value).toBe('')
+  await picker.setValue('10')
+  await flushPromises()
+  expect(mockApi).toHaveBeenCalledWith('/projects/1/chats/10')
+  expect(app.get('.chat-question').text()).toContain('已有对话')
+  await button('删除对话').trigger('click')
+  await flushPromises()
+  expect(mockApi).toHaveBeenCalledWith('/projects/1/chats/10', 'DELETE')
+  expect(picker.findAll('option')).toHaveLength(1)
+  expect(app.findAll('.chat-message')).toHaveLength(4)
+
+  app.unmount()
+  const reloaded = await render()
+  await reloaded.get('.nav-right button').trigger('click')
+  expect(reloaded.findAll('.chat-message')).toHaveLength(4)
+})
+
+it('快速切换账号和仓库时，各自读取并恢复独立的聊天记录和草稿', async () => {
+  projects = [project, { ...project, id: 2, name: '另一仓库' }]
+  chatRoutes(1, 'chats/messages', 'POST', { question: '所有者对话' })
+  chatRoutes(2, 'chats/messages', 'POST', { question: '另一仓库对话' })
+  actor = viewer
+  chatRoutes(1, 'chats/messages', 'POST', { question: '浏览者对话' })
+  actor = owner
+  const app = await render()
+  await app.get('.nav-right button').trigger('click')
+  await app.get('input[name=drawerQuestion]').setValue('所有者草稿')
+  await app.get('select[aria-label=快速切换账号]').setValue(viewer.id)
+  await flushPromises()
+  await app.get('.nav-right button').trigger('click')
+  expect(app.get('.chat-question').text()).toBe('浏览者对话')
+  expect(app.get('input[name=drawerQuestion]').element.value).toBe('')
+  await app.get('input[name=drawerQuestion]').setValue('浏览者草稿')
+  await app.get('select[aria-label=快速切换账号]').setValue(owner.id)
+  await flushPromises()
+  await app.get('.nav-right button').trigger('click')
+  expect(app.get('.chat-question').text()).toBe('所有者对话')
+  expect(app.get('input[name=drawerQuestion]').element.value).toBe('所有者草稿')
+  await button('另一仓库', '.repo-pills').trigger('click')
+  await flushPromises()
+  await app.get('.nav-right button').trigger('click')
+  expect(mockApi).toHaveBeenCalledWith('/projects/2/chats')
+  expect(app.get('.chat-question').text()).toBe('另一仓库对话')
+  expect(app.get('input[name=drawerQuestion]').element.value).toBe('')
+  await button(project.name, '.repo-pills').trigger('click')
+  await flushPromises()
+  await app.get('.nav-right button').trigger('click')
+  expect(app.get('.chat-question').text()).toBe('所有者对话')
+  expect(app.get('input[name=drawerQuestion]').element.value).toBe('所有者草稿')
+})
+
+it('账号切换后才返回的消息仍写回发起账号的会话', async () => {
+  let finishSend = () => {}
+  mockApi.mockImplementation((async (path, method, payload) => {
+    const response = handler(path, method, payload)
+    if (path.endsWith('/chats/messages')) await new Promise<void>(resolve => { finishSend = resolve })
+    return response
   }) as typeof api)
-  await render()
-  await wrapper!.get('form').trigger('submit')
+  const app = await render()
+  await app.get('.nav-right button').trigger('click')
+  await app.get('input[name=drawerQuestion]').setValue('正在等待的旧账号消息')
+  await app.get('.ask-inline').trigger('submit')
+  await app.get('select[aria-label=快速切换账号]').setValue(viewer.id)
   await flushPromises()
-  expect(wrapper!.get('[role=alert]').text()).toContain('密码错误')
-  await wrapper!.get('[aria-label="关闭提示"]').trigger('click')
-  wrapper!.unmount()
-
-  actor = developer
-  savedProjects = []
-  mockApi.mockImplementation(handler as typeof api)
-  await render()
-  await button('+ 接入本地仓库').trigger('click')
-  await wrapper!.get('input[name=projectName]').setValue('FreshRepo')
-  await wrapper!.get('input[name=repositoryPath]').setValue('D:/Project/LimingjieDesktop')
-  await wrapper!.get('form.form-panel').trigger('submit')
+  await app.get('.nav-right button').trigger('click')
+  finishSend()
   await flushPromises()
-  expect(wrapper!.text()).toContain('FreshRepo')
+  expect(app.findAll('.chat-message')).toHaveLength(0)
+  expect(mockApi.mock.calls.filter(([path]) => path === '/projects/1/chats')).toHaveLength(2)
+  await app.get('select[aria-label=快速切换账号]').setValue(owner.id)
+  await flushPromises()
+  await app.get('.nav-right button').trigger('click')
+  expect(app.get('.chat-question').text()).toBe('正在等待的旧账号消息')
 })
+
+it('历史加载失败后可以重试，发送失败时草稿保留', async () => {
+  let loads = 0
+  mockApi.mockImplementation((async (path, method, payload) => {
+    if (path === '/projects/1/chats' && ++loads <= 2) throw new ApiError(503, '会话暂不可用')
+    if (path.endsWith('/chats/messages')) throw new ApiError(503, '提问暂不可用')
+    return handler(path, method, payload)
+  }) as typeof api)
+  const app = await render()
+  await app.get('.nav-right button').trigger('click')
+  await flushPromises()
+  expect(app.get('.drawer-chat [role=alert]').text()).toContain('会话暂不可用')
+  await button('重试加载').trigger('click')
+  await flushPromises()
+  await app.get('input[name=drawerQuestion]').setValue('重试用的草稿')
+  await app.get('.ask-inline').trigger('submit')
+  await flushPromises()
+  expect(app.get('.drawer-chat [role=alert]').text()).toContain('提问暂不可用')
+  expect(app.get('input[name=drawerQuestion]').element.value).toBe('重试用的草稿')
+})
+
+it('切换并记住明暗主题，拒绝无效的已存设置', async () => {
+  localStorage.setItem('impacttrace-theme', 'invalid')
+  const app = await render()
+  expect(document.documentElement.dataset.theme).toBe('light')
+  await app.get('[aria-label=切换明暗主题]').trigger('click')
+  expect(document.documentElement.dataset.theme).toBe('dark')
+  expect(localStorage.getItem('impacttrace-theme')).toBe('dark')
+  expect(app.get('[aria-label=切换明暗主题]').text()).toBe('☀️ 浅色')
+  app.unmount()
+  const reloaded = await render()
+  expect(document.documentElement.dataset.theme).toBe('dark')
+  await reloaded.get('[aria-label=切换明暗主题]').trigger('click')
+  expect(document.documentElement.dataset.theme).toBe('light')
+  expect(localStorage.getItem('impacttrace-theme')).toBe('light')
+})
+
+it('滚动超过 180px 显示回到顶部按钮，抽屉打开时让出位置', async () => {
+  const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+  vi.stubGlobal('scrollY', 180)
+  const app = await render()
+  expect(app.find('.back-to-top').exists()).toBe(false)
+  vi.stubGlobal('scrollY', 181)
+  window.dispatchEvent(new Event('scroll'))
+  await app.vm.$nextTick()
+  expect(app.get('.back-to-top').classes()).not.toContain('beside-drawer')
+  await app.get('.nav-right button').trigger('click')
+  expect(app.get('.back-to-top').classes()).toContain('beside-drawer')
+  await app.get('.back-to-top').trigger('click')
+  expect(scrollTo).toHaveBeenCalledExactlyOnceWith({ top: 0, behavior: 'smooth' })
+  vi.stubGlobal('scrollY', 0)
+  window.dispatchEvent(new Event('scroll'))
+  await app.vm.$nextTick()
+  expect(app.find('.back-to-top').exists()).toBe(false)
+})
+

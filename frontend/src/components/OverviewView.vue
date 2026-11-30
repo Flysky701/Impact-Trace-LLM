@@ -1,295 +1,277 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { DataCard, DrawerFocus, FlowStep, MaintenanceNote, RepoOverview, RoleBlock, Storyline } from '../api'
+import { api, type Anchor, type DrawerFocus, type ImpactTopology, type MacroFlow, type MaintenanceNote, type RepoTopology } from '../api'
+import TopologyCanvas, { type TopologyCrumb, type TopologyTone } from './TopologyCanvas.vue'
 
-const props = defineProps<{
-  overview: RepoOverview | null
-  loading: boolean
-  llmConfigured: boolean
-  notes: MaintenanceNote[]
-}>()
-
+const props = withDefaults(defineProps<{
+  projectId: number
+  revision?: string
+  notes?: MaintenanceNote[]
+  impact?: ImpactTopology
+}>(), { revision: 'HEAD' })
 const emit = defineEmits<{
   inspect: [focus: DrawerFocus]
-  generateAi: []
-  openSettings: []
+  openCode: [anchor: Anchor, revision: string]
+  error: [cause: unknown]
 }>()
 
-const activeRoleId = ref<string>('all')
-const activeStoryId = ref<string>('')
+const topology = ref<RepoTopology | null>(null)
+const loading = ref(false)
+const failed = ref(false)
+const mode = ref<'architecture' | 'flows' | 'data'>('architecture')
+const moduleId = ref('')
+const submoduleId = ref('')
+const selectedId = ref('')
+const flowScope = ref('')
+const flowSection = ref<HTMLElement | null>(null)
 
-watch(() => props.overview, val => {
-  activeRoleId.value = 'all'
-  activeStoryId.value = val?.storylines?.[0]?.id || ''
+watch(() => [props.projectId, props.revision] as const, async ([projectId, revision], _, onCleanup) => {
+  let active = true
+  onCleanup(() => { active = false })
+  topology.value = null
+  moduleId.value = ''; submoduleId.value = ''; selectedId.value = ''; flowScope.value = ''
+  mode.value = 'architecture'
+  loading.value = true
+  failed.value = false
+  try {
+    const result = await api<RepoTopology>(`/projects/${projectId}/topology?revision=${encodeURIComponent(revision)}`)
+    if (active) topology.value = result
+  } catch (cause) {
+    if (active) { failed.value = true; emit('error', cause) }
+  } finally {
+    if (active) loading.value = false
+  }
 }, { immediate: true })
 
-const activeStory = computed<Storyline | null>(() => {
-  const list = props.overview?.storylines || []
-  return list.find(s => s.id === activeStoryId.value) || list[0] || null
-})
-
-// Automatic 2-row layered layout for SVG topology based on out-degree vs in-degree
-const graphLayout = computed(() => {
-  const roles = props.overview?.roles || []
-  const flows = props.overview?.roleFlows || []
-  if (!roles.length) return { width: 920, height: 240, nodes: [], edges: [] }
-
-  const outDeg: Record<string, number> = {}
-  const inDeg: Record<string, number> = {}
-  for (const r of roles) { outDeg[r.id] = 0; inDeg[r.id] = 0 }
-  for (const f of flows) {
-    outDeg[f.from] = (outDeg[f.from] || 0) + 1
-    inDeg[f.to] = (inDeg[f.to] || 0) + 1
-  }
-
-  const sorted = [...roles].sort((a, b) => (outDeg[b.id] - inDeg[b.id]) - (outDeg[a.id] - inDeg[a.id]))
-  const topCount = roles.length <= 3 ? roles.length : Math.max(1, Math.min(2, Math.ceil(roles.length / 3)))
-  const topRow = sorted.slice(0, topCount)
-  const bottomRow = sorted.slice(topCount)
-
-  const width = 920
-  const nodeW = 196
-  const nodeH = 66
-  const height = bottomRow.length ? 276 : 140
-
-  const coords: Record<string, { x: number; y: number; role: RoleBlock }> = {}
-  const placeRow = (items: RoleBlock[], y: number) => {
-    const gap = (width - items.length * nodeW) / (items.length + 1)
-    items.forEach((role, idx) => {
-      coords[role.id] = { x: Math.round(gap + idx * (nodeW + gap)), y, role }
-    })
-  }
-  placeRow(topRow, 24)
-  if (bottomRow.length) placeRow(bottomRow, 184)
-
-  const edges = flows.flatMap((f, idx) => {
-    const src = coords[f.from]
-    const dst = coords[f.to]
-    if (!src || !dst) return []
-    const sameRow = src.y === dst.y
-    const leftToRight = src.x <= dst.x
-    const x1 = sameRow ? (leftToRight ? src.x + nodeW : src.x) : src.x + nodeW / 2
-    const y1 = sameRow ? src.y + Math.round(nodeH / 2) : src.y + nodeH
-    const x2 = sameRow ? (leftToRight ? dst.x : dst.x + nodeW) : dst.x + nodeW / 2
-    const y2 = sameRow ? dst.y + Math.round(nodeH / 2) : dst.y
-    const path = sameRow
-      ? `M ${x1} ${y1} L ${x2} ${y2}`
-      : `M ${x1} ${y1} C ${x1} ${(y1 + y2) / 2}, ${x2} ${(y1 + y2) / 2}, ${x2} ${y2}`
-    const lx = Math.round((x1 + x2) / 2)
-    const ly = sameRow ? y1 - 8 : Math.round((y1 + y2) / 2) + (idx % 2 === 0 ? -9 : 11)
-    const active = activeRoleId.value === 'all' || f.from === activeRoleId.value || f.to === activeRoleId.value
-    return [{ key: `${f.from}-${f.to}-${idx}`, path, lx, ly, label: f.action, active }]
+const modules = computed(() => topology.value?.l1.nodes ?? [])
+const subgraph = computed(() => topology.value?.l2[moduleId.value])
+const components = computed(() => topology.value?.l3[submoduleId.value])
+const version = computed(() => props.revision === 'WORKTREE' ? 'WORKTREE' : topology.value?.commit || props.revision)
+const currentModule = computed(() => modules.value.find(node => node.id === moduleId.value))
+const currentSubmodule = computed(() => subgraph.value?.nodes.find(node => node.id === submoduleId.value))
+const breadcrumbs = computed<TopologyCrumb[]>(() => {
+  if (mode.value !== 'architecture') return []
+  const crumbs: TopologyCrumb[] = [{ id: 'root', label: '全仓全景' }]
+  if (currentModule.value) crumbs.push({ id: `module:${moduleId.value}`, label: currentModule.value.title, moduleId: moduleId.value })
+  if (currentSubmodule.value) crumbs.push({
+    id: `submodule:${submoduleId.value}`, label: currentSubmodule.value.title, moduleId: moduleId.value, submoduleId: submoduleId.value,
   })
-
-  return {
-    width,
-    height,
-    nodeW,
-    nodeH,
-    nodes: Object.values(coords).map(n => ({
-      ...n,
-      active: activeRoleId.value === 'all' || activeRoleId.value === n.role.id ||
-        flows.some(f => (f.from === activeRoleId.value && f.to === n.role.id) || (f.to === activeRoleId.value && f.from === n.role.id)),
-      selected: activeRoleId.value === n.role.id,
-      notes: props.notes.filter(nt => !nt.resolved && nt.target_key === n.role.id).length,
-    })),
-    edges,
-  }
+  return crumbs
+})
+const flowOptions = computed(() => {
+  const groups = modules.value.map(parent => ({ title: parent.title, nodes: topology.value?.l2[parent.id]?.nodes ?? [] }))
+    .filter(group => group.nodes.length)
+  return groups.flatMap(group => group.nodes.map(sub => ({
+    id: sub.id, label: groups.length > 1 ? `${group.title} · ${sub.title}` : sub.title,
+  })))
 })
 
-function inspectRole(role: RoleBlock) {
+const toneRules: [TopologyTone, RegExp][] = [
+  ['vision', /\b(vision|ocr|recognition|classifier|screen|detector)\b|视觉|画面识别|文字识别|图像识别|状态分类/i],
+  ['io', /\b(device|adb|protocol|network|api|http|capture|session)\b|设备|触控|采集|抓屏|协议|通信|会话/i],
+  ['data', /\b(data|gamedata|account|accounts|db|database|storages?|tables?|models?|entity|cache|queries|middlewares|operations|profile)\b|账本|账号|游戏数据|数据库|数据表|数据模型|缓存|存储/i],
+  ['ui', /\b(app|ui|views?|overlay|frontend|dialog)\b|界面|前端|浮层|界面交互/i],
+  ['infra', /\b(platform|desktop|infra|config|settings|utils?|runtime|other|helper|adapter)\b|底座|桌面适配|辅助|基础设施|运行配置|通用工具|保险箱/i],
+  ['core', /\b(core|shared|labyrinth|guild|auto|strategy|processor|logic|rules|workflow|service|jobs)\b|核心业务|迷宫|公会|自动任务|决策策略|流程处理|控制调度|业务规则|业务流程/i],
+]
+
+function topologyTone(id: string, label: string, fallback: TopologyTone = 'core') {
+  const name = (id.split(/[/:]/).at(-1) ?? id).replace(/([a-z0-9])([A-Z])/g, '$1 $2').replaceAll('_', ' ')
+  return toneRules.find(([, pattern]) => pattern.test(name))?.[0]
+    ?? toneRules.find(([, pattern]) => pattern.test(label))?.[0] ?? fallback
+}
+
+const moduleTone = computed(() => currentModule.value ? topologyTone(currentModule.value.id, currentModule.value.title) : 'core')
+const submoduleTone = computed(() => currentSubmodule.value
+  ? topologyTone(currentSubmodule.value.id, currentSubmodule.value.title, moduleTone.value) : moduleTone.value)
+
+const noteGroups = computed(() => {
+  const groups = new Map<string, MaintenanceNote[]>()
+  if (!topology.value) return groups
+  const moduleAliases = new Map(modules.value.map(node => [node.id, node.id]))
+  const aliasOwners = new Map<string, Set<string>>()
+  for (const node of modules.value) {
+    for (const alias of node.sourceModules) {
+      const owners = aliasOwners.get(alias) ?? new Set<string>()
+      owners.add(node.id)
+      aliasOwners.set(alias, owners)
+    }
+  }
+  for (const [alias, owners] of aliasOwners) {
+    if (owners.size === 1 && !moduleAliases.has(alias)) moduleAliases.set(alias, [...owners][0])
+  }
+  const parents = new Map<string, string>()
+  const paths = new Map<string, string>()
+  for (const [id, graph] of Object.entries(topology.value.l2)) {
+    for (const sub of graph.nodes) {
+      parents.set(sub.id, id)
+      for (const path of sub.filePaths) paths.set(path, sub.id)
+    }
+  }
+  const flowPaths = new Map(Object.values(topology.value.l3).flatMap(graph => graph.macroFlows.map(flow => [flow.id, flow.filePath] as const)))
+  function add(id: string, note: MaintenanceNote) {
+    const matching = groups.get(id) ?? []
+    matching.push(note)
+    groups.set(id, matching)
+  }
+  for (const note of props.notes ?? []) {
+    const key = note.target_key
+    const module = moduleAliases.get(key)
+    if (note.target_type === 'module' && module) {
+      add(module, note)
+      continue
+    }
+    const path = (note.file_path || flowPaths.get(key) || key.split('::', 1)[0]).replaceAll('\\', '/')
+    const directSubmodule = note.target_type === 'submodule' && parents.has(key)
+    const sub = directSubmodule ? key : paths.get(path)
+    if (sub) {
+      add(parents.get(sub)!, note)
+      add(sub, note)
+      if (!directSubmodule) add(path, note)
+    }
+  }
+  return groups
+})
+
+function issueCount(id: string, serverCount: number) {
+  return props.notes === undefined ? serverCount : noteGroups.value.get(id)?.filter(note => !note.resolved).length ?? 0
+}
+
+const allFlows = computed(() => Object.values(topology.value?.l3 ?? {}).flatMap(graph => graph.macroFlows))
+const flows = computed(() => mode.value === 'architecture' ? components.value?.macroFlows ?? []
+  : flowScope.value ? topology.value?.l3[flowScope.value]?.macroFlows ?? [] : allFlows.value)
+
+const nodes = computed(() => {
+  if (mode.value === 'data') return (topology.value?.dataGraph.nodes ?? []).map(node => ({
+    ...node, tone: 'data' as const, metricsText: `${node.fieldCount} 个字段`,
+  }))
+  if (components.value) return components.value.nodes.map(node => ({
+    ...node, tone: topologyTone(node.id, node.title, submoduleTone.value),
+    metricsText: `${node.lineCount} 行`, issueCount: issueCount(node.id, node.issueCount),
+    status: props.impact?.changedFiles.includes(node.path) ? 'changed' as const : undefined,
+  }))
+  return (subgraph.value?.nodes ?? modules.value).map(node => {
+    const changed = subgraph.value ? props.impact?.changedL2 : props.impact?.changedL1
+    const affected = subgraph.value ? props.impact?.affectedL2 : props.impact?.affectedL1
+    return {
+      ...node, tone: topologyTone(node.id, node.title, moduleTone.value), subtitle: node.description, canDrillDown: true,
+      badgeText: 'submoduleCount' in node ? `${node.submoduleCount} 个子域` : undefined,
+      metricsText: `${node.fileCount} 个文件 · ${node.lineCount} 行`, issueCount: issueCount(node.id, node.issueCount),
+      status: changed?.includes(node.id) ? 'changed' as const : affected?.includes(node.id) ? 'affected' as const : undefined,
+    }
+  })
+})
+
+const edges = computed(() => {
+  const links = mode.value === 'data' ? topology.value?.dataGraph.edges
+    : components.value?.edges ?? subgraph.value?.edges ?? topology.value?.l1.edges
+  return (links ?? []).map(edge => ({
+    ...edge, label: edge.kind === 'foreignKey'
+      ? [edge.childColumns?.join('、'), edge.parentColumns?.join('、')].filter(Boolean).join(' → ') || '外键'
+      : `调用 ×${edge.weight}`,
+  }))
+})
+
+function setMode(next: typeof mode.value) {
+  if (next === 'flows' && mode.value !== 'flows') flowScope.value = submoduleId.value
+  mode.value = next
+  selectedId.value = ''
+}
+
+function goTo(module = '', submodule = '') {
+  moduleId.value = module; submoduleId.value = submodule; selectedId.value = ''
+}
+
+function goUp() { goTo(submoduleId.value ? moduleId.value : '') }
+
+function navigateCrumb(crumb: TopologyCrumb) { goTo(crumb.moduleId, crumb.submoduleId) }
+
+function jumpToFlows() { flowSection.value?.scrollIntoView({ behavior: 'smooth', block: 'start' }) }
+
+function drill(id: string) {
+  if (subgraph.value?.nodes.some(node => node.id === id)) goTo(moduleId.value, id)
+  else if (topology.value?.l2[id]) goTo(id)
+}
+
+function inspectNode(id: string) {
+  selectedId.value = id
+  const node = nodes.value.find(item => item.id === id)
+  if (!node) return
+  const targetType = mode.value === 'data' ? 'symbol' : components.value ? 'file' : subgraph.value ? 'submodule' : 'module'
   emit('inspect', {
-    title: role.title,
-    subtitle: role.subtitle,
-    howPlain: role.plainHow,
-    targetType: 'module',
-    targetKey: role.id,
-    revision: props.overview?.revision || 'HEAD',
-    anchors: role.anchors,
+    title: node.title, subtitle: node.subtitle, howPlain: node.subtitle,
+    targetType, targetKey: id, revision: version.value, anchors: node.anchors,
+    relatedNoteIds: noteGroups.value.get(id)?.map(note => note.id),
+    ...('path' in node ? { filePath: node.path } : {}),
   })
 }
 
-function inspectStep(story: Storyline, step: FlowStep) {
+function inspectStep(flow: MacroFlow, step: MacroFlow['steps'][number]) {
   emit('inspect', {
-    title: `${story.title} · 步骤 ${step.stepNo}`,
-    subtitle: step.what,
-    howPlain: `${step.why}\n\n${step.howPlain}`,
-    targetType: 'flow',
-    targetKey: `${story.id}:step-${step.stepNo}`,
-    revision: props.overview?.revision || 'HEAD',
-    anchors: step.anchors,
-  })
-}
-
-function inspectData(card: DataCard) {
-  emit('inspect', {
-    title: card.plainName,
-    subtitle: card.purpose,
-    howPlain: card.relations.length
-      ? `${card.rawName}（${card.fieldCount} 字段）· ${card.relations.join('，')}`
-      : `${card.rawName}（${card.fieldCount} 字段）`,
-    targetType: 'symbol',
-    targetKey: card.rawName,
-    revision: props.overview?.revision || 'HEAD',
-    anchors: card.anchors,
+    title: `${flow.title} · 第 ${step.stepNo} 步`, subtitle: step.what,
+    howPlain: [step.why, step.howPlain].filter(Boolean).join('\n\n'),
+    targetType: 'flow', targetKey: flow.id, revision: version.value, anchors: step.anchors,
+    filePath: step.anchors[0]?.path || flow.filePath, lineNumber: step.anchors[0]?.line,
   })
 }
 </script>
 
 <template>
-  <div v-if="loading && !overview" class="card empty-box large">正在扫描仓库拓扑…</div>
+  <section class="stack-md architecture-view" aria-label="仓库架构">
+    <p v-if="loading" class="empty-box" role="status">正在整理仓库拓扑…</p>
+    <p v-else-if="failed" class="empty-box">暂时无法显示仓库拓扑。</p>
+    <template v-else-if="topology">
+      <header class="architecture-toolbar">
+        <nav class="pill-group" aria-label="拓扑模式">
+          <button type="button" class="tab-pill" :class="{ active: mode === 'architecture' }" :aria-pressed="mode === 'architecture'" @click="setMode('architecture')">分层架构拓扑</button>
+          <button type="button" class="tab-pill" :class="{ active: mode === 'flows' }" :aria-pressed="mode === 'flows'" @click="setMode('flows')">宏观业务流程</button>
+          <button type="button" class="tab-pill" :class="{ active: mode === 'data' }" :aria-pressed="mode === 'data'" @click="setMode('data')">数据模型拓扑</button>
+        </nav>
+        <p class="muted">{{ topology.language }} · {{ topology.stats.files }} 个文件 · {{ topology.stats.lines }} 行 <code v-if="topology.commit" :title="topology.commit">· {{ topology.commit.slice(0, 8) }}</code></p>
+        <button v-if="mode === 'architecture' && components" type="button" class="btn btn-sm flow-jump" @click="jumpToFlows">↓ 跳转下方流程</button>
+      </header>
 
-  <div v-else-if="overview" class="stack-md">
-    <section class="card summary-banner">
-      <div class="summary-main">
-        <div class="row-gap">
-          <span class="badge">{{ overview.language.toUpperCase() }}</span>
-          <code class="sha-chip">{{ overview.commit.slice(0, 8) }}</code>
-          <span v-if="overview.sourceMode === 'llm'" class="badge badge-blue">AI · {{ overview.modelName }}</span>
+      <TopologyCanvas v-if="mode !== 'flows'" :nodes="nodes" :edges="edges" :selected-id="selectedId"
+        :breadcrumbs="breadcrumbs" :can-go-up="mode === 'architecture' && Boolean(moduleId)" :can-go-root="mode === 'architecture' && Boolean(moduleId)"
+        @select="inspectNode" @drill-down="drill" @go-up="goUp" @go-root="goTo()" @navigate-crumb="navigateCrumb" />
+
+      <section v-if="mode === 'flows' || components && mode === 'architecture'" ref="flowSection" class="stack-sm architecture-flows">
+        <div class="row-between">
+          <h3>{{ mode === 'flows' ? '业务流程' : '核心组件的执行流程' }}</h3>
+          <label v-if="mode === 'flows'" class="flow-filter">按子域筛选
+            <select v-model="flowScope" aria-label="按子域筛选">
+              <option value="">全仓流程</option>
+              <option v-for="sub in flowOptions" :key="sub.id" :value="sub.id">{{ sub.label }}</option>
+            </select>
+          </label>
         </div>
-        <h2 class="summary-title">{{ overview.headline }}</h2>
-        <p class="summary-desc">{{ overview.narrative }}</p>
-      </div>
-
-      <div class="summary-side">
-        <div class="stat-pills">
-          <div><span>文件</span><strong>{{ overview.stats.files }}</strong></div>
-          <div><span>代码行</span><strong>{{ overview.stats.lines.toLocaleString() }}</strong></div>
-          <div><span>模块</span><strong>{{ overview.roles.length }}</strong></div>
-          <div><span>测试</span><strong>{{ overview.stats.testFiles }}</strong></div>
-        </div>
-        <button
-          type="button"
-          class="btn btn-sm"
-          :disabled="loading"
-          @click="llmConfigured ? emit('generateAi') : emit('openSettings')"
-        >
-          {{ loading ? '生成中…' : llmConfigured ? 'AI 重新提炼' : '配置 AI 密钥' }}
-        </button>
-      </div>
-    </section>
-
-    <section class="card">
-      <div class="card-head">
-        <span class="card-title">模块分工与数据流向</span>
-        <div class="row-gap">
-          <button v-if="activeRoleId !== 'all'" type="button" class="btn btn-sm" @click="activeRoleId = 'all'">
-            重置筛选
-          </button>
-        </div>
-      </div>
-
-      <div class="topology-wrap">
-        <svg class="topology-svg" :viewBox="`0 0 ${graphLayout.width} ${graphLayout.height}`" role="img" aria-label="模块协作流向图">
-          <defs>
-            <marker id="flow-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-              <path d="M0 1 L10 5 L0 9 Z" fill="#94a3b8" />
-            </marker>
-            <marker id="flow-arrow-active" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-              <path d="M0 1 L10 5 L0 9 Z" fill="#2563eb" />
-            </marker>
-          </defs>
-
-          <g v-for="edge in graphLayout.edges" :key="edge.key" :opacity="edge.active ? 1 : 0.22">
-            <path
-              :d="edge.path"
-              fill="none"
-              :stroke="edge.active && activeRoleId !== 'all' ? '#2563eb' : '#94a3b8'"
-              :stroke-width="edge.active && activeRoleId !== 'all' ? 2 : 1.5"
-              :marker-end="edge.active && activeRoleId !== 'all' ? 'url(#flow-arrow-active)' : 'url(#flow-arrow)'"
-            />
-            <text :x="edge.lx" :y="edge.ly" text-anchor="middle" class="svg-edge-label">{{ edge.label }}</text>
-          </g>
-
-          <g
-            v-for="node in graphLayout.nodes"
-            :key="node.role.id"
-            class="svg-node"
-            :class="{ selected: node.selected, dimmed: !node.active }"
-            tabindex="0"
-            role="button"
-            @click="activeRoleId = activeRoleId === node.role.id ? 'all' : node.role.id"
-          >
-            <rect :x="node.x" :y="node.y" :width="graphLayout.nodeW" :height="graphLayout.nodeH" rx="8" />
-            <text :x="node.x + 14" :y="node.y + 26" class="svg-node-title">{{ node.role.title }}</text>
-            <text :x="node.x + 14" :y="node.y + 47" class="svg-node-meta">
-              {{ node.role.fileCount }} 文件 · {{ node.role.lineCount.toLocaleString() }} 行{{ node.notes ? ` · ${node.notes} 便签` : '' }}
-            </text>
-          </g>
-        </svg>
-      </div>
-
-      <div class="role-strip">
-        <div
-          v-for="role in overview.roles"
-          :key="role.id"
-          class="role-mini"
-          :class="{ active: activeRoleId === role.id }"
-          @click="inspectRole(role)"
-        >
-          <div class="row-between">
-            <strong>{{ role.title }}</strong>
-            <span class="arrow-hint">详情 →</span>
-          </div>
-          <p>{{ role.subtitle }}</p>
-        </div>
-      </div>
-    </section>
-
-    <section v-if="overview.storylines.length" class="card">
-      <div class="card-head">
-        <span class="card-title">核心运行链路</span>
-        <div class="pill-group">
-          <button
-            v-for="st in overview.storylines"
-            :key="st.id"
-            type="button"
-            class="tab-pill"
-            :class="{ active: activeStory?.id === st.id }"
-            @click="activeStoryId = st.id"
-          >
-            {{ st.title }}
-          </button>
-        </div>
-      </div>
-
-      <div v-if="activeStory" class="pipeline-body">
-        <div class="pipeline-track">
-          <button
-            v-for="step in activeStory.steps"
-            :key="step.stepNo"
-            type="button"
-            class="pipeline-step"
-            @click="inspectStep(activeStory, step)"
-          >
-            <span class="step-idx">{{ String(step.stepNo).padStart(2, '0') }}</span>
-            <strong>{{ step.what }}</strong>
-            <p>{{ step.why }}</p>
-          </button>
-        </div>
-      </div>
-    </section>
-
-    <section v-if="overview.dataCards.length" class="card">
-      <div class="card-head">
-        <span class="card-title">数据模型 ({{ overview.dataCards.length }})</span>
-      </div>
-      <div class="schema-grid">
-        <button
-          v-for="dc in overview.dataCards"
-          :key="dc.id"
-          type="button"
-          class="schema-card"
-          @click="inspectData(dc)"
-        >
-          <div class="row-between">
-            <strong>{{ dc.plainName }}</strong>
-            <span class="muted">{{ dc.fieldCount }} 字段</span>
-          </div>
-          <code>{{ dc.rawName }}</code>
-          <span v-if="dc.relations.length" class="schema-rel">{{ dc.relations[0] }}</span>
-        </button>
-      </div>
-    </section>
-  </div>
+        <p v-if="!flows.length" class="card empty-box">当前范围没有可展示的流程。</p>
+        <article v-for="flow in flows" :key="flow.id" class="card pad-md stack-sm flow-card">
+          <h4>{{ flow.title }}</h4>
+          <p><span class="badge">触发时机</span> {{ flow.when }}</p>
+          <ol>
+            <li v-for="step in flow.steps" :key="step.stepNo">
+              <button class="btn" type="button" @click="inspectStep(flow, step)">{{ step.what }}</button>
+              <button v-if="step.anchors[0]" class="code-chip" type="button" @click="emit('openCode', step.anchors[0], version)">源码 · L{{ step.anchors[0].line }}</button>
+              <p v-if="step.why || step.howPlain" class="muted">{{ [step.why, step.howPlain].filter(Boolean).join(' · ') }}</p>
+            </li>
+          </ol>
+          <p><span class="badge">预期结果</span> {{ flow.outcome }}</p>
+        </article>
+      </section>
+    </template>
+  </section>
 </template>
+
+<style scoped>
+.architecture-view { gap: 8px; }
+.architecture-toolbar { display: flex; align-items: center; gap: 12px; height: 36px; overflow-x: auto; white-space: nowrap; }
+.architecture-toolbar nav { flex: none; flex-wrap: nowrap; }
+.flow-jump { margin-inline-start: auto; }
+.architecture-flows { scroll-margin-top: 70px; }
+.flow-filter { flex-direction: row; align-items: center; }
+.flow-card ol { margin: 0; padding-inline-start: 26px; }
+.flow-card li { padding: 4px 0; }
+.flow-card li p { margin-top: 4px; }
+.flow-card .code-chip { margin-inline-start: 6px; }
+</style>

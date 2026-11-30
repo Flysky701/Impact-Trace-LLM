@@ -1,20 +1,22 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, provide, ref } from 'vue'
 import {
   api, ApiError,
-  type AnalysisSummary, type Anchor, type DrawerFocus, type GitStatus,
-  type History, type LlmSettings, type MaintenanceNote, type Project,
-  type RepoOverview, type RepoRefs, type User,
+  type AiStatus, type AnalysisDetail, type AnalysisSummary, type Anchor, type AppConfig, type DrawerFocus,
+  type GitStatus, type History, type LlmSettings, type MaintenanceNote, type Project,
+  type ProjectMemberItem, type ProjectSetup, type RepoRefs, type User,
 } from './api'
+import AdminAccessModal from './components/AdminAccessModal.vue'
 import CodeExplorerView from './components/CodeExplorerView.vue'
 import ContextDrawer from './components/ContextDrawer.vue'
 import GitWorkspaceView from './components/GitWorkspaceView.vue'
 import LlmSettingsModal from './components/LlmSettingsModal.vue'
-import MaintenanceView from './components/MaintenanceView.vue'
 import OverviewView from './components/OverviewView.vue'
 import ReviewView from './components/ReviewView.vue'
+import { createProjectChatCache, loadProjectChats, projectChatCacheKey } from './projectChats'
 
-type TabId = 'code' | 'overview' | 'git' | 'review' | 'maintenance'
+type Tab = 'overview' | 'code' | 'git' | 'review'
+type ComparePreset = { base: string; head: string; title: string; taskType?: 'commit_compare' | 'pull_request' }
 
 const user = ref<User | null>(null)
 const username = ref('')
@@ -22,59 +24,97 @@ const password = ref('')
 const error = ref('')
 const loading = ref(false)
 const restoring = ref(true)
+const config = ref<AppConfig | null>(null)
+const accounts = ref<User[]>([])
+const aiStatus = ref<AiStatus | null>(null)
+const llmSettings = ref<LlmSettings | null>(null)
+const showLlm = ref(false)
+const showAccess = ref(false)
+const changingAccount = ref(false)
+const getProjectChat = createProjectChatCache(id => user.value?.id === id && !changingAccount.value)
+provide(projectChatCacheKey, getProjectChat)
+
+const themeKey = 'impacttrace-theme'
+const theme = ref<'light' | 'dark'>('light')
+try { if (localStorage.getItem(themeKey) === 'dark') theme.value = 'dark' } catch {}
+document.documentElement.dataset.theme = theme.value
+const showBackToTop = ref(false)
+
+function toggleTheme() {
+  theme.value = theme.value === 'light' ? 'dark' : 'light'
+  document.documentElement.dataset.theme = theme.value
+  try { localStorage.setItem(themeKey, theme.value) } catch {}
+}
+
+function updateBackToTop() { showBackToTop.value = window.scrollY > 180 }
+function scrollToTop() { window.scrollTo({ top: 0, behavior: 'smooth' }) }
 
 const projects = ref<Project[]>([])
-const reviewers = ref<User[]>([])
-const roots = ref<string[]>([])
-const llmSettings = ref<LlmSettings | null>(null)
-const showLlmModal = ref(false)
+const projectId = ref<number>()
+const selected = computed(() => projects.value.find(project => project.id === projectId.value))
+const activeTab = ref<Tab>('overview')
+const gitPane = ref<'changes' | 'commits'>('changes')
+const taskId = ref<number | null>(null)
+const presetCompare = ref<ComparePreset | null>(null)
+const architectureTask = ref<AnalysisDetail | null>(null)
+const returningToReview = ref(false)
 
-const selected = ref<Project | null>(null)
-const activeTab = ref<TabId>('code')
-
-const refsData = ref<RepoRefs | null>(null)
+const refs = ref<RepoRefs | null>(null)
 const gitStatus = ref<GitStatus | null>(null)
 const history = ref<History | null>(null)
 const offset = ref(0)
-
-const overview = ref<RepoOverview | null>(null)
-const overviewLoading = ref(false)
 const analyses = ref<AnalysisSummary[]>([])
 const notes = ref<MaintenanceNote[]>([])
+const members = ref<ProjectMemberItem[] | null>(null)
 const drawerFocus = ref<DrawerFocus | null>(null)
-
-const targetCodeRef = ref('')
-const targetCodeFile = ref('')
-const highlightRange = ref<[number, number] | null>(null)
-const presetCompare = ref<{ base: string; head: string; title: string } | null>(null)
+const codeTarget = ref<{ revision: string; path: string; range: [number, number] | null } | null>(null)
 
 const showForm = ref(false)
 const editingProject = ref(false)
 const name = ref('')
 const repositoryPath = ref('')
 const description = ref('')
-const reviewerId = ref<number | null>(null)
+const ownerId = ref<number | null>(null)
+const candidates = ref<User[]>([])
+const serverRoots = ref<string[]>([])
 
-let generation = 0
-const isDeveloper = computed(() => user.value?.role === 'developer')
-const isReviewer = computed(() => user.value?.role === 'reviewer')
-const openNoteCount = computed(() => notes.value.filter(n => !n.resolved).length)
-const dirtyCount = computed(() =>
-  (gitStatus.value?.staged.length || 0) +
-  (gitStatus.value?.unstaged.length || 0) +
-  (gitStatus.value?.untracked.length || 0)
-)
+let session = 0
+let workspace = 0
+let historyRequest = 0
+let notesRequest = 0
+let projectsRequest = 0
+const isAdmin = computed(() => user.value?.role === 'admin')
+const isMaintainer = computed(() => isAdmin.value || selected.value?.my_access === 'maintainer')
+const canWrite = computed(() => {
+  if (!user.value || !selected.value) return false
+  const access = selected.value.my_access
+  return isAdmin.value || access === 'maintainer' || access === 'collaborator' || access === undefined
+})
+const canWriteGit = computed(() => canWrite.value && (user.value?.role !== 'reviewer' || isMaintainer.value))
+const canCreate = computed(() => config.value?.can_create_projects || isAdmin.value)
+const canEdit = computed(() => isAdmin.value || !isServer.value && isMaintainer.value)
+const canConfigureAi = computed(() => isAdmin.value || aiStatus.value?.can_configure)
+const isServer = computed(() => config.value?.mode ? config.value.mode === 'server' : !accounts.value.length && !config.value?.can_create_projects)
+const contributorCount = computed(() => members.value?.filter(member => member.access_level !== 'viewer').length ?? selected.value?.member_count)
+const pullCount = computed(() => analyses.value.filter(item => item.task_type === 'pull_request' && item.latest_verdict !== 'approved').length)
+const openNoteCount = computed(() => notes.value.filter(note => !note.resolved).length)
+const dirtyCount = computed(() => gitStatus.value ? gitStatus.value.staged.length + gitStatus.value.unstaged.length + gitStatus.value.untracked.length : 0)
+
+function resetWorkspace() {
+  workspace++
+  refs.value = null; gitStatus.value = null; history.value = null; offset.value = 0
+  analyses.value = []; notes.value = []; members.value = null; drawerFocus.value = null
+  codeTarget.value = null; taskId.value = null; presetCompare.value = null
+  architectureTask.value = null; returningToReview.value = false; gitPane.value = 'changes'
+  editingProject.value = false
+}
 
 function clearSession() {
-  generation++
-  loading.value = false; overviewLoading.value = false
-  user.value = null; projects.value = []; selected.value = null
-  refsData.value = null; gitStatus.value = null; history.value = null
-  overview.value = null; analyses.value = []; notes.value = []; drawerFocus.value = null
-  roots.value = []; reviewers.value = []; showForm.value = false; editingProject.value = false
-  llmSettings.value = null; showLlmModal.value = false
-  password.value = ''; name.value = ''; repositoryPath.value = ''; description.value = ''
-  reviewerId.value = null
+  session++
+  resetWorkspace()
+  user.value = null; config.value = null; accounts.value = []; projects.value = []; projectId.value = undefined
+  aiStatus.value = null; llmSettings.value = null; showLlm.value = false; showAccess.value = false
+  showForm.value = false; candidates.value = []; serverRoots.value = []; password.value = ''
 }
 
 function failure(cause: unknown) {
@@ -82,13 +122,29 @@ function failure(cause: unknown) {
   error.value = cause instanceof Error ? cause.message : '操作失败，请重试。'
 }
 
-async function loadWorkspaceMeta() {
-  projects.value = await api<Project[]>('/projects')
-  llmSettings.value = await api<LlmSettings>('/settings/llm').catch(() => null)
-  if (isDeveloper.value) {
-    reviewers.value = await api<User[]>('/reviewers')
-    roots.value = (await api<{ repository_roots: string[] }>('/config')).repository_roots
+async function readConfig() {
+  try { return await api<AppConfig>('/config') }
+  catch (cause) {
+    if (user.value?.role === 'reviewer' && cause instanceof ApiError && cause.status === 403) return null
+    throw cause
   }
+}
+
+async function readAccounts() {
+  try { return await api<User[]>('/dev/accounts') }
+  catch (cause) {
+    if (cause instanceof ApiError && cause.status === 404) return []
+    throw cause
+  }
+}
+
+async function loadWorkspaceMeta() {
+  const token = session
+  const [available, settings, status, localAccounts] = await Promise.all([
+    api<Project[]>('/projects'), readConfig(), api<AiStatus>('/ai/status'), readAccounts(),
+  ])
+  if (token !== session) return
+  projects.value = available; config.value = settings; aiStatus.value = status; accounts.value = localAccounts
 }
 
 async function login() {
@@ -97,155 +153,299 @@ async function login() {
     user.value = await api<User>('/auth/login', 'POST', { username: username.value, password: password.value })
     password.value = ''
     await loadWorkspaceMeta()
-    if (projects.value.length) await selectProject(projects.value[0])
+    openInitialProject()
   } catch (cause) { failure(cause) }
   finally { loading.value = false }
 }
 
 async function logout() {
   loading.value = true; error.value = ''
-  try { await api('/auth/logout', 'POST'); clearSession() }
+  changingAccount.value = true
+  try { await api('/auth/logout', 'POST'); clearSession(); writeRoute('', true) }
   catch (cause) { failure(cause) }
-  finally { loading.value = false }
+  finally { loading.value = false; changingAccount.value = false }
 }
 
-async function createProject() {
+async function switchAccount(event: Event) {
+  const picker = event.target as HTMLSelectElement
+  const id = Number(picker.value)
+  picker.value = String(user.value?.id ?? '')
+  if (loading.value || id === user.value?.id) return
+  const previous = { id: projectId.value, tab: activeTab.value, task: taskId.value, pane: gitPane.value }
   loading.value = true; error.value = ''
+  changingAccount.value = true
   try {
-    const project = await api<Project>('/projects', 'POST', {
-      name: name.value, repository_path: repositoryPath.value,
-      description: description.value, reviewer_id: reviewerId.value,
-    })
+    const next = await api<User>('/dev/switch-user', 'POST', { user_id: id })
+    clearSession()
+    user.value = next
+    changingAccount.value = false
     await loadWorkspaceMeta()
-    showForm.value = false; name.value = ''; repositoryPath.value = ''; description.value = ''
-    await selectProject(project)
+    if (projects.value.some(project => project.id === previous.id) && previous.id !== undefined) {
+      openProject(previous.id, previous.tab, previous.task)
+      gitPane.value = previous.pane
+    } else openInitialProject()
   } catch (cause) { failure(cause) }
-  finally { loading.value = false }
+  finally { loading.value = false; changingAccount.value = false }
 }
 
-function toggleEditProject() {
+async function openAiSettings() {
+  if (!canConfigureAi.value) return
+  const token = session
+  try {
+    const settings = await api<LlmSettings>('/settings/llm')
+    if (session === token) { llmSettings.value = settings; showLlm.value = true }
+  } catch (cause) { if (session === token) failure(cause) }
+}
+
+function saveAiSettings(settings: LlmSettings) {
+  llmSettings.value = settings
+  aiStatus.value = { ...aiStatus.value, configured: settings.configured, model: settings.model }
+}
+
+async function loadServerProjectForm() {
+  if (!isServer.value) return
+  const token = session
+  try {
+    const [setup, users] = await Promise.all([api<ProjectSetup>('/admin/project-setup'), api<User[]>('/users/assignable')])
+    if (token !== session) return
+    serverRoots.value = setup.repository_roots
+    candidates.value = users.filter(person => person.role !== 'reviewer')
+  } catch (cause) { if (token === session) failure(cause) }
+}
+
+function toggleCreate() {
+  showForm.value = !showForm.value
+  if (!showForm.value) return
+  editingProject.value = false
+  name.value = ''; repositoryPath.value = ''; description.value = ''; ownerId.value = null
+  void loadServerProjectForm()
+}
+
+function toggleEdit() {
   if (!selected.value) return
   editingProject.value = !editingProject.value
-  name.value = selected.value.name
-  description.value = selected.value.description
-  reviewerId.value = selected.value.reviewer_id
+  showForm.value = false
+  name.value = selected.value.name; description.value = selected.value.description
 }
 
-async function saveProjectEdit() {
-  if (!selected.value) return
+async function saveProject(edit: boolean) {
+  if (loading.value || !name.value.trim() || (edit ? !canEdit.value : !canCreate.value)) return
+  if (!edit && (!repositoryPath.value.trim() || isServer.value && !ownerId.value)) return
   loading.value = true; error.value = ''
+  const token = session
   try {
-    const updated = await api<Project>(`/projects/${selected.value.id}`, 'PATCH', {
-      name: name.value, description: description.value, reviewer_id: reviewerId.value,
-    })
-    selected.value = updated
-    editingProject.value = false
-    projects.value = await api<Project[]>('/projects')
-  } catch (cause) { failure(cause) }
+    const fields = { name: name.value.trim(), description: description.value.trim() }
+    const project = edit
+      ? await api<Project>(`/projects/${projectId.value}`, 'PATCH', fields)
+      : await api<Project>('/projects', 'POST', {
+        ...fields, repository_path: repositoryPath.value.trim(), ...(isServer.value ? { owner_id: ownerId.value } : {}),
+      })
+    if (token !== session) return
+    projects.value = [project, ...projects.value.filter(item => item.id !== project.id)]
+    showForm.value = false; editingProject.value = false
+    if (!edit) openProject(project.id)
+  } catch (cause) { if (token === session) failure(cause) }
   finally { loading.value = false }
 }
 
-async function refreshGitStatus() {
-  if (!selected.value) return
-  gitStatus.value = await api<GitStatus>(`/projects/${selected.value.id}/git/status`).catch(() => null)
+async function refreshProjectPermissions(updated?: User) {
+  const token = session
+  const request = ++projectsRequest
+  if (updated?.id === user.value?.id && updated) {
+    user.value = updated
+    aiStatus.value = null
+    const [status, nextConfig] = await Promise.all([
+      api<AiStatus>('/ai/status'), readConfig(),
+    ]).catch(cause => { if (session === token) failure(cause); return [null, null] as const })
+    if (token !== session || request !== projectsRequest) return
+    aiStatus.value = status; config.value = nextConfig
+  }
+  try {
+    const next = await api<Project[]>('/projects')
+    if (token !== session || request !== projectsRequest) return
+    projects.value = next
+    if (!selected.value) openInitialProject()
+    else await refreshMembers()
+    if (!isAdmin.value && !isMaintainer.value) showAccess.value = false
+  } catch (cause) { if (token === session && request === projectsRequest) failure(cause) }
 }
 
 async function refreshRefs() {
-  if (!selected.value) return
-  refsData.value = await api<RepoRefs>(`/projects/${selected.value.id}/refs`).catch(() => null)
+  const token = workspace
+  const next = await api<RepoRefs>(`/projects/${projectId.value}/refs`).catch(() => null)
+  if (token === workspace) refs.value = next
+}
+
+async function refreshGitStatus() {
+  const token = workspace
+  const next = await api<GitStatus>(`/projects/${projectId.value}/git/status`).catch(() => null)
+  if (token === workspace) gitStatus.value = next
+}
+
+async function refreshMembers() {
+  const token = workspace
+  const next = await api<ProjectMemberItem[]>(`/projects/${projectId.value}/members`).catch(() => null)
+  if (token === workspace) members.value = next
 }
 
 async function refreshNotes() {
-  if (!selected.value) return
-  notes.value = await api<MaintenanceNote[]>(`/projects/${selected.value.id}/notes`).catch(() => [])
+  const token = workspace
+  const request = ++notesRequest
+  try {
+    const next = await api<MaintenanceNote[]>(`/projects/${projectId.value}/notes`)
+    if (token === workspace && request === notesRequest) notes.value = next
+  } catch (cause) { if (token === workspace && request === notesRequest) failure(cause) }
 }
 
 async function refreshAnalyses() {
-  if (!selected.value) return
-  analyses.value = await api<AnalysisSummary[]>(`/projects/${selected.value.id}/analyses`).catch(() => [])
+  const token = workspace
+  try {
+    const next = await api<AnalysisSummary[]>(`/projects/${projectId.value}/analyses`)
+    if (token === workspace) analyses.value = next
+  } catch (cause) { if (token === workspace) failure(cause) }
 }
 
 async function loadHistory() {
-  if (!selected.value) return
-  const current = ++generation
+  const token = workspace
+  const request = ++historyRequest
   try {
-    const res = await api<History>(`/projects/${selected.value.id}/commits?offset=${offset.value}`)
-    if (current === generation) history.value = res
-  } catch (cause) { if (current === generation) failure(cause) }
+    const next = await api<History>(`/projects/${projectId.value}/commits?offset=${offset.value}`)
+    if (token === workspace && request === historyRequest) history.value = next
+  } catch (cause) { if (token === workspace && request === historyRequest) failure(cause) }
 }
 
-async function paginateHistory(delta: number) {
+function paginate(delta: number) {
   offset.value = Math.max(0, offset.value + delta)
-  await loadHistory()
+  void loadHistory()
 }
 
-async function loadOverview(forceAi = false) {
-  if (!selected.value) return
-  const pid = selected.value.id
-  overviewLoading.value = true; error.value = ''
-  try {
-    overview.value = forceAi
-      ? await api<RepoOverview>(`/projects/${pid}/overview/generate`, 'POST', { revision: 'HEAD', use_llm: true })
-      : await api<RepoOverview>(`/projects/${pid}/overview?revision=HEAD`)
-  } catch (cause) { failure(cause) }
-  finally { overviewLoading.value = false }
-}
-
-async function selectProject(project: Project) {
-  selected.value = project
-  drawerFocus.value = null
-  editingProject.value = false
+function onCommitted() {
   offset.value = 0
-  targetCodeRef.value = ''
-  targetCodeFile.value = ''
-  highlightRange.value = null
-  overview.value = null
-  await Promise.all([
-    refreshRefs(),
-    refreshGitStatus(),
-    loadHistory(),
-    loadOverview(false),
-    refreshAnalyses(),
-    refreshNotes(),
-  ])
+  void Promise.all([refreshRefs(), refreshGitStatus(), loadHistory()])
 }
 
-async function onCommitted() {
-  offset.value = 0
-  await Promise.all([refreshRefs(), refreshGitStatus(), loadHistory(), loadOverview(false)])
+function readRoute() {
+  return /^#\/projects\/(\d+)\/pulls(?:\/(\d+))?$/.exec(window.location.hash)
 }
 
-function jumpToAnchor(anchor: Anchor, rev: string) {
+function writeRoute(hash: string, replace = false) {
+  if (window.location.hash === hash) return
+  const url = window.location.pathname + window.location.search + hash
+  if (replace) window.history.replaceState(null, '', url)
+  else window.history.pushState(null, '', url)
+}
+
+function pullRoute() {
+  return `#/projects/${projectId.value}/pulls${taskId.value ? '/' + taskId.value : ''}`
+}
+
+function selectTask(id: number | null) {
+  taskId.value = id
   drawerFocus.value = null
-  targetCodeRef.value = rev || 'HEAD'
-  targetCodeFile.value = anchor.path
-  highlightRange.value = [anchor.line, anchor.end || anchor.line]
+  writeRoute(pullRoute())
+}
+
+function openProject(id: number, tab: Tab = 'overview', task: number | null = null) {
+  resetWorkspace()
+  projectId.value = id
+  activeTab.value = tab
+  taskId.value = task
+  writeRoute(tab === 'review' ? pullRoute() : '', true)
+  if (user.value) void loadProjectChats(getProjectChat(user.value.id, id))
+  void Promise.all([refreshRefs(), refreshGitStatus(), loadHistory(), refreshAnalyses(), refreshNotes(), refreshMembers()])
+}
+
+function openInitialProject() {
+  const route = readRoute()
+  const requested = route && projects.value.find(project => project.id === Number(route[1]))
+  if (route && !requested) error.value = '当前账号无法打开链接中的仓库。'
+  if (requested) openProject(requested.id, 'review', Number(route?.[2]) || null)
+  else if (projects.value[0]) openProject(projects.value[0].id)
+  else { projectId.value = undefined; resetWorkspace(); writeRoute('', true) }
+}
+
+function navigate(tab: Tab) {
+  activeTab.value = tab; drawerFocus.value = null; codeTarget.value = null
+  architectureTask.value = null; returningToReview.value = false; presetCompare.value = null
+  if (tab === 'review') selectTask(null)
+  else writeRoute('')
+}
+
+function applyHistoryRoute() {
+  if (!user.value) return
+  const route = readRoute()
+  if (!route) { navigate('overview'); return }
+  const id = Number(route[1])
+  if (!projects.value.some(project => project.id === id)) { error.value = '当前账号无法打开链接中的仓库。'; return }
+  const task = Number(route[2]) || null
+  if (projectId.value !== id) openProject(id, 'review', task)
+  else {
+    activeTab.value = 'review'; taskId.value = task
+    architectureTask.value = null; returningToReview.value = false; drawerFocus.value = null; presetCompare.value = null
+  }
+}
+
+function openGit(pane: 'changes' | 'commits') {
+  gitPane.value = pane
+  navigate('git')
+}
+
+function openArchitecture(task: AnalysisDetail) {
+  architectureTask.value = task
+  returningToReview.value = true
+  drawerFocus.value = null
+  activeTab.value = 'overview'
+}
+
+function jumpToAnchor(anchor: Anchor, revision: string) {
+  returningToReview.value ||= activeTab.value === 'review'
+  drawerFocus.value = null
+  codeTarget.value = { revision: revision || 'HEAD', path: anchor.path, range: [anchor.line, anchor.end || anchor.line] }
   activeTab.value = 'code'
 }
 
-function openSourceFromGit(path: string, rev: string) {
-  targetCodeRef.value = rev
-  targetCodeFile.value = path
-  highlightRange.value = null
+function openSource(path: string, revision: string) {
+  codeTarget.value = { revision, path, range: null }
   activeTab.value = 'code'
 }
 
-function triggerReview(base: string, head: string, title: string) {
-  presetCompare.value = { base, head, title }
-  activeTab.value = 'review'
+function openDraft(base: string, head: string, title: string, taskType: ComparePreset['taskType'] = 'pull_request') {
+  navigate('review')
+  const target = taskType === 'pull_request'
+    ? refs.value?.branches.find(branch => ['main', 'master'].includes(branch.name) && !branch.current && branch.sha !== head)?.name
+    : undefined
+  presetCompare.value = { base: target || base, head, title, taskType }
 }
 
+function focusRepository() {
+  drawerFocus.value = {
+    title: selected.value?.name ?? '仓库', subtitle: '全仓问答与批注', howPlain: '', targetType: 'module',
+    targetKey: `repository:${projectId.value}`, revision: architectureTask.value?.head_sha || 'HEAD', anchors: [], repositoryWide: true,
+  }
+}
+
+function toggleDrawer() {
+  if (drawerFocus.value) drawerFocus.value = null
+  else focusRepository()
+}
+
+onUnmounted(() => {
+  session++; workspace++; changingAccount.value = true
+  window.removeEventListener('hashchange', applyHistoryRoute)
+  window.removeEventListener('scroll', updateBackToTop)
+})
 onMounted(async () => {
+  window.addEventListener('hashchange', applyHistoryRoute)
+  window.addEventListener('scroll', updateBackToTop, { passive: true })
+  updateBackToTop()
   try {
     user.value = await api<User>('/auth/me')
     await loadWorkspaceMeta()
-    if (projects.value.length) await selectProject(projects.value[0])
+    openInitialProject()
   } catch (cause) {
     if (cause instanceof ApiError && cause.status === 401) clearSession()
     else failure(cause)
-  } finally {
-    restoring.value = false
-  }
+  } finally { restoring.value = false }
 })
 </script>
 
@@ -253,270 +453,133 @@ onMounted(async () => {
   <div class="shell">
     <header class="global-nav">
       <div class="nav-left">
-        <a class="logo" href="/" aria-label="ImpactTrace">
-          <span class="logo-mark">IT</span>
-          <span class="logo-text">ImpactTrace</span>
-        </a>
-
-        <template v-if="user">
-          <span class="nav-divider">/</span>
-          <div class="repo-pills">
-            <button
-              v-for="proj in projects"
-              :key="proj.id"
-              type="button"
-              class="repo-pill"
-              :class="{ active: selected?.id === proj.id }"
-              @click="selectProject(proj)"
-            >
-              {{ proj.name }}
-            </button>
-            <button v-if="isDeveloper" type="button" class="repo-add" @click="showForm = !showForm">
-              {{ showForm ? '取消' : '+ 接入仓库' }}
-            </button>
-          </div>
-        </template>
+        <a class="logo" href="/" aria-label="ImpactTrace"><span class="logo-mark">IT</span><span class="logo-text">ImpactTrace</span></a>
+        <div v-if="user && !restoring" class="repo-pills" aria-label="仓库列表">
+          <button v-for="project in projects" :key="project.id" type="button" class="repo-pill"
+            :class="{ active: project.id === projectId }" :aria-pressed="project.id === projectId"
+            :disabled="loading" @click="openProject(project.id)">{{ project.name }}</button>
+          <button v-if="canCreate" type="button" class="repo-add" :disabled="loading" @click="toggleCreate">
+            {{ showForm ? '取消接入' : '+ 接入仓库' }}
+          </button>
+        </div>
       </div>
-
-      <div v-if="user" class="nav-right">
-        <button
-          type="button"
-          class="ai-status-btn"
-          :class="{ on: llmSettings?.configured }"
-          @click="showLlmModal = true"
-        >
-          <span class="status-dot"></span>
-          <span>{{ llmSettings?.configured ? llmSettings.model : 'AI 接口' }}</span>
+      <div class="nav-right">
+        <template v-if="user && !restoring">
+          <button v-if="selected" type="button" class="btn btn-sm" :aria-pressed="Boolean(drawerFocus)" @click="toggleDrawer">
+            问答与批注 <span v-if="openNoteCount" class="tab-count">{{ openNoteCount }}</span>
+          </button>
+          <button v-if="isAdmin || selected && isMaintainer" type="button" class="btn btn-sm" @click="showAccess = true">
+            {{ isAdmin ? '成员与权限' : '仓库成员' }}
+          </button>
+          <button v-if="canConfigureAi" type="button" class="ai-status-btn" @click="openAiSettings">AI 模型 · {{ aiStatus?.configured ? aiStatus.model : '未配置' }}</button>
+          <span v-else-if="aiStatus" class="ai-status-btn">AI 模型 · {{ aiStatus.configured ? aiStatus.model : '未配置' }}</span>
+          <select v-if="accounts.length" :value="user.id" aria-label="快速切换账号" :disabled="loading" @change="switchAccount">
+            <option v-for="account in accounts" :key="account.id" :value="account.id">{{ account.username }}</option>
+          </select>
+          <span class="user-chip">{{ user.username }}<template v-if="isAdmin"> · 系统管理员</template></span>
+          <button type="button" class="nav-logout" :disabled="loading" @click="logout">退出</button>
+        </template>
+        <button type="button" class="btn btn-sm theme-toggle" aria-label="切换明暗主题" @click="toggleTheme">
+          {{ theme === 'light' ? '🌙 深色' : '☀️ 浅色' }}
         </button>
-        <span class="user-chip">
-          {{ user.username }} · {{ isDeveloper ? '开发' : '审阅' }}
-        </span>
-        <button type="button" class="nav-logout" :disabled="loading" @click="logout">退出</button>
       </div>
     </header>
 
-    <div v-if="error" class="container" style="padding-top: 12px; padding-bottom: 0">
+    <div v-if="error" class="container workspace-alert">
       <div class="alert-bar err" role="alert">
         <span>{{ error }}</span>
         <button type="button" class="icon-close" aria-label="关闭提示" @click="error = ''">✕</button>
       </div>
     </div>
-
-    <div v-if="restoring" class="empty-box large">加载中…</div>
-
+    <div v-if="restoring" class="empty-box large" role="status">加载中…</div>
     <main v-else-if="!user" class="auth-wrap">
       <form class="card auth-card" @submit.prevent="login">
-        <div class="auth-head">
-          <span class="logo-mark large">IT</span>
-          <h1>登录本地代码工作台</h1>
-        </div>
-        <label>
-          用户名
-          <input v-model="username" name="username" autocomplete="username" required maxlength="80" />
-        </label>
-        <label>
-          密码
-          <input v-model="password" name="password" type="password" autocomplete="current-password" required maxlength="256" />
-        </label>
-        <button class="btn btn-primary btn-block" :disabled="loading">
-          {{ loading ? '登录中…' : '登录' }}
-        </button>
+        <h1 class="auth-title">登录代码审阅工作台</h1>
+        <label>用户名<input v-model="username" name="username" autocomplete="username" required maxlength="80" /></label>
+        <label>密码<input v-model="password" name="password" type="password" autocomplete="current-password" required maxlength="256" /></label>
+        <button class="btn btn-primary btn-block" :disabled="loading">{{ loading ? '登录中…' : '登录' }}</button>
       </form>
     </main>
-
     <template v-else>
-      <div v-if="showForm && isDeveloper" class="container" style="padding-top: 14px; padding-bottom: 0">
-        <form class="card form-panel" @submit.prevent="createProject">
-          <div class="row-between" style="margin-bottom: 10px">
-            <strong>接入本地 Git 仓库</strong>
-            <small class="muted">允许目录：{{ roots.join(' ; ') }}</small>
-          </div>
-          <div class="grid-4">
-            <label>
-              仓库名称
-              <input v-model="name" name="projectName" required maxlength="100" placeholder="LimingjieDesktop" />
+      <div v-if="showForm && canCreate" class="container workspace-alert">
+        <form class="card form-panel" @submit.prevent="saveProject(false)">
+          <strong>{{ isServer ? '接入服务器仓库' : '接入本地 Git 仓库' }}</strong>
+          <div class="grid-2">
+            <label>仓库名称<input v-model="name" name="projectName" required maxlength="100" /></label>
+            <label>工作副本路径<input v-model="repositoryPath" name="repositoryPath" required maxlength="1000" />
+              <small v-if="(isServer ? serverRoots : config?.repository_roots)?.length" class="muted">允许目录 {{ (isServer ? serverRoots : config?.repository_roots)?.join('、') }}</small>
             </label>
-            <label class="span-2">
-              本地路径
-              <input v-model="repositoryPath" name="repositoryPath" required placeholder="D:\Project\LimingjieDesktop" />
-            </label>
-            <label>
-              指定审核人
-              <select v-model="reviewerId" name="reviewer">
-                <option :value="null">不指定</option>
-                <option v-for="person in reviewers" :key="person.id" :value="person.id">{{ person.username }}</option>
+            <label v-if="isServer">仓库所有者
+              <select v-model="ownerId" name="ownerId" required>
+                <option :value="null" disabled>选择所有者</option>
+                <option v-for="person in candidates" :key="person.id" :value="person.id">{{ person.username }}</option>
               </select>
             </label>
+            <label>说明（可选）<input v-model="description" name="description" maxlength="2000" /></label>
           </div>
-          <div class="row-between" style="margin-top: 10px">
-            <input v-model="description" name="description" placeholder="备注（可选）" style="max-width: 420px" />
-            <button class="btn btn-primary btn-sm" :disabled="loading">{{ loading ? '读取中…' : '确认接入' }}</button>
-          </div>
+          <div class="row-end"><button class="btn btn-primary" :disabled="loading || isServer && !ownerId">确认接入</button></div>
         </form>
       </div>
-
-      <div v-if="!selected" class="container">
-        <div class="card empty-box large">
-          <p>{{ isDeveloper ? '尚未接入仓库' : '暂无分配给你的仓库' }}</p>
-          <button v-if="isDeveloper" type="button" class="btn btn-primary" style="margin-top: 10px" @click="showForm = true">
-            + 接入本地仓库
-          </button>
-        </div>
-      </div>
-
+      <main v-if="!selected" class="container workspace-main">
+        <p class="card empty-box large">{{ canCreate ? '尚未接入仓库。' : '暂无可访问的仓库。' }}</p>
+      </main>
       <template v-else>
-        <div class="repo-header">
+        <section class="repo-header">
           <div class="container repo-header-inner">
             <div class="repo-title-row">
-              <div class="row-gap">
-                <h1 class="repo-name">{{ selected.name }}</h1>
-                <code class="repo-path-badge">{{ selected.repository_path }}</code>
-                <span v-if="refsData?.current_branch" class="branch-badge">
-                  <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M9.5 3.25a2.25 2.25 0 1 1 3 2.122V6A2.5 2.5 0 0 1 10 8.5H6a1 1 0 0 0-1 1v1.128a2.251 2.251 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.5 0v1.836A2.493 2.493 0 0 1 6 7h4a1 1 0 0 0 1-1v-.628A2.25 2.25 0 0 1 9.5 3.25Z"/></svg>
-                  {{ refsData.current_branch }}
-                </span>
-                <button
-                  v-if="dirtyCount > 0"
-                  type="button"
-                  class="dirty-badge"
-                  @click="activeTab = 'git'"
-                >
-                  {{ dirtyCount }} 处未提交变更
-                </button>
-              </div>
-
-              <button v-if="isDeveloper" type="button" class="btn btn-sm" @click="toggleEditProject">
-                {{ editingProject ? '收起设置' : '设置' }}
-              </button>
+              <h1 class="repo-name" :title="selected.name">{{ selected.name }}</h1>
+              <span v-if="refs?.current_branch" class="branch-badge" :title="refs.current_branch">{{ refs.current_branch }}</span>
+              <button v-if="dirtyCount" type="button" class="dirty-badge" @click="openGit('changes')">{{ dirtyCount }} 处未提交变更</button>
             </div>
-
-            <form v-if="editingProject && isDeveloper" class="edit-inline" @submit.prevent="saveProjectEdit">
-              <input v-model="name" name="editProjectName" required maxlength="100" placeholder="名称" />
-              <input v-model="description" name="editDescription" placeholder="备注" />
-              <select v-model="reviewerId" name="editReviewer">
-                <option :value="null">无审核人</option>
-                <option v-for="person in reviewers" :key="person.id" :value="person.id">{{ person.username }}</option>
-              </select>
-              <button type="submit" class="btn btn-primary btn-sm" :disabled="loading">保存</button>
-            </form>
-
             <nav class="repo-tabs" aria-label="仓库视图">
-              <button type="button" :class="{ active: activeTab === 'code' }" @click="activeTab = 'code'; targetCodeFile = ''">
-                <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor"><path d="m11.28 3.22 4.25 4.25a.75.75 0 0 1 0 1.06l-4.25 4.25a.749.749 0 0 1-1.275-.326.749.749 0 0 1 .215-.734L13.94 8l-3.72-3.72a.749.749 0 0 1 .326-1.275.749.749 0 0 1 .734.215Zm-6.56 0a.751.751 0 0 1 1.042.018.751.751 0 0 1 .018 1.042L2.06 8l3.72 3.72a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215L.47 8.53a.75.75 0 0 1 0-1.06Z"/></svg>
-                代码
-              </button>
-              <button type="button" :class="{ active: activeTab === 'overview' }" @click="activeTab = 'overview'">
-                <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor"><path d="M1.75 1h12.5c.966 0 1.75.784 1.75 1.75v10.5A1.75 1.75 0 0 1 14.25 15H1.75A1.75 1.75 0 0 1 0 13.25V2.75C0 1.784.784 1 1.75 1ZM1.5 2.75v10.5c0 .138.112.25.25.25h12.5a.25.25 0 0 0 .25-.25V2.75a.25.25 0 0 0-.25-.25H1.75a.25.25 0 0 0-.25.25ZM5 6.25a.75.75 0 0 1 .75-.75h4.5a.75.75 0 0 1 0 1.5h-4.5A.75.75 0 0 1 5 6.25Zm0 3.5a.75.75 0 0 1 .75-.75h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1-.75-.75Z"/></svg>
-                架构导览
-              </button>
-              <button type="button" :class="{ active: activeTab === 'git' }" @click="activeTab = 'git'">
-                <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor"><path d="M11.93 8.5a4.002 4.002 0 0 1-7.86 0H.75a.75.75 0 0 1 0-1.5h3.32a4.002 4.002 0 0 1 7.86 0h3.32a.75.75 0 0 1 0 1.5Zm-1.43-.75a2.5 2.5 0 1 0-5 0 2.5 2.5 0 0 0 5 0Z"/></svg>
-                Git 工作区
-                <em v-if="dirtyCount" class="tab-count">{{ dirtyCount }}</em>
-              </button>
-              <button type="button" :class="{ active: activeTab === 'review' }" @click="activeTab = 'review'">
-                <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor"><path d="M5.22 14.78a.75.75 0 0 0 1.06-1.06L4.56 12h8.69a.75.75 0 0 0 0-1.5H4.56l1.72-1.72a.75.75 0 0 0-1.06-1.06l-3 3a.75.75 0 0 0 0 1.06l3 3Zm5.56-6.5a.75.75 0 1 0 1.06-1.06l-3-3a.75.75 0 0 0-1.06 0l-3 3a.75.75 0 0 0 1.06 1.06L7.56 6.5h8.69a.75.75 0 0 0 0-1.5H7.56l1.72-1.72Z"/></svg>
-                影响审阅
-                <em v-if="analyses.length" class="tab-count">{{ analyses.length }}</em>
-              </button>
-              <button type="button" :class="{ active: activeTab === 'maintenance' }" @click="activeTab = 'maintenance'">
-                <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor"><path d="M0 1.75C0 .784.784 0 1.75 0h12.5C15.216 0 16 .784 16 1.75v9.5A1.75 1.75 0 0 1 14.25 13H8.06l-2.573 2.573A1.458 1.458 0 0 1 3 14.543V13H1.75A1.75 1.75 0 0 1 0 11.25Zm1.75-.25a.25.25 0 0 0-.25.25v9.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h6.5a.25.25 0 0 0 .25-.25v-9.5a.25.25 0 0 0-.25-.25Z"/></svg>
-                问答与便签
-                <em v-if="openNoteCount" class="tab-count">{{ openNoteCount }}</em>
+              <button type="button" :class="{ active: activeTab === 'overview' }" @click="navigate('overview')">架构拓扑</button>
+              <button type="button" :class="{ active: activeTab === 'code' }" @click="navigate('code')">代码仓库</button>
+              <button type="button" :class="{ active: activeTab === 'git' }" @click="openGit('changes')">提交与分支</button>
+              <button type="button" :class="{ active: activeTab === 'review' }" @click="navigate('review')">
+                合并请求 <span v-if="pullCount" class="tab-count">{{ pullCount }}</span>
               </button>
             </nav>
+            <div v-if="canEdit" class="repo-settings">
+              <form v-if="editingProject" class="edit-inline" @submit.prevent="saveProject(true)">
+                <input v-model="name" name="editProjectName" aria-label="仓库名称" required maxlength="100" />
+                <input v-model="description" name="editDescription" aria-label="仓库说明" maxlength="2000" />
+                <button class="btn btn-primary btn-sm" :disabled="loading">保存</button>
+              </form>
+              <button type="button" class="btn btn-sm" :aria-expanded="editingProject" @click="toggleEdit">{{ editingProject ? '收起设置' : '仓库设置' }}</button>
+            </div>
           </div>
-        </div>
-
-        <main class="container workspace-main">
-          <CodeExplorerView
-            v-if="activeTab === 'code'"
-            :project-id="selected.id"
-            :repo-name="selected.name"
-            :refs="refsData"
-            :latest-commit="history?.commits?.[0] || null"
-            :total-commits="history?.total || 0"
-            :initial-ref="targetCodeRef"
-            :initial-file="targetCodeFile"
-            :highlight-range="highlightRange"
-            @open-commits="activeTab = 'git'"
-            @error="failure"
-          />
-
-          <OverviewView
-            v-else-if="activeTab === 'overview'"
-            :overview="overview"
-            :loading="overviewLoading"
-            :llm-configured="Boolean(llmSettings?.configured)"
-            :notes="notes"
-            @inspect="f => drawerFocus = f"
-            @generate-ai="loadOverview(true)"
-            @open-settings="showLlmModal = true"
-          />
-
-          <GitWorkspaceView
-            v-else-if="activeTab === 'git'"
-            :project-id="selected.id"
-            :is-developer="isDeveloper"
-            :git-status="gitStatus"
-            :commits="history?.commits || []"
-            :total-commits="history?.total || 0"
-            :offset="offset"
-            @status-changed="refreshGitStatus"
-            @committed="onCommitted"
-            @paginate="paginateHistory"
-            @open-source="openSourceFromGit"
-            @review-refs="triggerReview"
-            @error="failure"
-          />
-
-          <ReviewView
-            v-else-if="activeTab === 'review'"
-            :project-id="selected.id"
-            :is-developer="isDeveloper"
-            :is-reviewer="isReviewer"
-            :llm-configured="Boolean(llmSettings?.configured)"
-            :commits="history?.commits || []"
-            :analyses="analyses"
-            :preset-compare="presetCompare"
-            @preset-consumed="presetCompare = null"
-            @inspect="f => drawerFocus = f"
-            @open-anchor="jumpToAnchor"
-            @analyses-changed="refreshAnalyses"
-            @open-settings="showLlmModal = true"
-          />
-
-          <MaintenanceView
-            v-else
-            :project-id="selected.id"
-            :revision="overview?.commit || 'HEAD'"
-            :roles="overview?.roles || []"
-            :hotspots="overview?.hotspots || []"
-            :notes="notes"
-            @inspect="f => drawerFocus = f"
-            @open-anchor="jumpToAnchor"
-            @notes-changed="refreshNotes"
-          />
+        </section>
+        <main :key="`${user.id}:${selected.id}`" class="container workspace-main stack-md">
+          <div v-if="returningToReview" class="row-between">
+            <button type="button" class="btn btn-sm" @click="activeTab = 'review'; returningToReview = false; architectureTask = null; drawerFocus = null; selectTask(taskId)">← 返回合并请求</button>
+            <span v-if="architectureTask" class="muted">{{ architectureTask.title }}</span>
+          </div>
+          <OverviewView v-if="activeTab === 'overview'" :project-id="selected.id" :revision="architectureTask?.head_sha || 'HEAD'"
+            :notes="notes" :impact="architectureTask?.result.impactTopology"
+            @inspect="drawerFocus = $event" @open-code="jumpToAnchor" @error="failure" />
+          <CodeExplorerView v-else-if="activeTab === 'code'" :project-id="selected.id" :repo-name="selected.name" :refs="refs"
+            :latest-commit="history?.commits[0] || null" :total-commits="history?.total || 0"
+            :initial-ref="codeTarget?.revision" :target-file="codeTarget?.path" :highlight-range="codeTarget?.range"
+            :notes="notes" :can-write="canWrite" @inspect="drawerFocus = $event" @open-commits="openGit('commits')" @error="failure" />
+          <GitWorkspaceView v-else-if="activeTab === 'git'" :key="gitPane" :project-id="selected.id" :can-write="canWriteGit" :can-preview="canWrite"
+            :git-status="gitStatus" :commits="history?.commits || []" :total-commits="history?.total || 0" :offset="offset" :initial-pane="gitPane"
+            @status-changed="refreshGitStatus" @committed="onCommitted" @branch-changed="onCommitted" @paginate="paginate"
+            @open-source="openSource" @review-refs="openDraft" @preview-worktree="openDraft('HEAD', 'WORKTREE', '工作区变动预审', 'commit_compare')" @error="failure" />
+          <ReviewView v-else :project-id="selected.id" :can-write="canWrite" :can-fetch="isServer && canWriteGit"
+            :current-user-id="user.id" :member-count="contributorCount" :llm-configured="Boolean(aiStatus?.configured)"
+            :analyses="analyses" :commits="history?.commits || []" :refs-data="refs" :initial-task-id="taskId" :preset-compare="presetCompare" :notes="notes"
+            @select-task="selectTask" @analyses-changed="refreshAnalyses" @notes-changed="refreshNotes" @refs-updated="refs = $event"
+            @preset-consumed="presetCompare = null" @inspect="drawerFocus = $event" @open-anchor="jumpToAnchor" @open-architecture="openArchitecture" />
+          <ContextDrawer v-if="drawerFocus" :project-id="selected.id" :user-id="user.id" :focus="drawerFocus" :notes="notes" :can-write="canWrite"
+            @close="drawerFocus = null" @clear-focus="focusRepository" @notes-changed="refreshNotes" @open-anchor="jumpToAnchor" />
         </main>
       </template>
+      <AdminAccessModal v-if="showAccess && isMaintainer" :projects="projects" :project-id="projectId" :is-admin="isAdmin"
+        @close="showAccess = false" @updated="refreshProjectPermissions" />
+      <LlmSettingsModal v-if="showLlm && canConfigureAi" :settings="llmSettings" :is-admin="canConfigureAi"
+        @close="showLlm = false" @updated="saveAiSettings" />
     </template>
-
-    <ContextDrawer
-      v-if="drawerFocus && selected"
-      :project-id="selected.id"
-      :focus="drawerFocus"
-      :notes="notes"
-      @close="drawerFocus = null"
-      @open-anchor="jumpToAnchor"
-      @note-created="refreshNotes"
-    />
-
-    <LlmSettingsModal
-      v-if="showLlmModal"
-      :settings="llmSettings"
-      :is-developer="isDeveloper"
-      @close="showLlmModal = false"
-      @updated="val => llmSettings = val"
-    />
+    <button v-if="showBackToTop" type="button" class="btn back-to-top" :class="{ 'beside-drawer': drawerFocus }"
+      aria-label="回到顶部" @click="scrollToTop">↑<span>回到顶部</span></button>
   </div>
 </template>

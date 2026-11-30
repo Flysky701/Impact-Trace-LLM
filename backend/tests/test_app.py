@@ -1,9 +1,10 @@
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from app.bootstrap import bootstrap
+from app.bootstrap import bootstrap, create_admin
 from app.config import ROOT, Settings
 from app.main import create_app
 from app.models import LoginSession, database
@@ -96,8 +97,9 @@ def test_project_validation(client, repository, tmp_path):
 def test_bootstrap_is_idempotent_and_config(tmp_path, monkeypatch):
     settings = Settings(f"sqlite:///{tmp_path / 'demo.db'}", (tmp_path,))
     output = tmp_path / "credentials.txt"
-    assert bootstrap(settings, output)[0] == 2
+    assert bootstrap(settings, output)[0] == 3
     credentials = output.read_text()
+    assert set(credentials.splitlines()) == {"admin: 12345678", "developer: 12345678", "reviewer: 12345678"}
     assert bootstrap(settings, output)[0] == 0
     assert output.read_text() == credentials
     app = create_app(settings)
@@ -118,5 +120,20 @@ def test_static_frontend(tmp_path):
     (tmp_path / "index.html").write_text("<h1>ImpactTrace</h1>")
     app = create_app(Settings("sqlite://", (tmp_path,), frontend_dist=tmp_path))
     with TestClient(app) as client:
-        assert "ImpactTrace" in client.get("/").text
+        index_res = client.get("/")
+        assert "ImpactTrace" in index_res.text
+        assert "no-store" in index_res.headers.get("cache-control", "")
         assert client.get("/api/not-a-route").status_code == 404
+
+
+def test_explicit_admin_provisioning_keeps_existing_accounts(tmp_path):
+    settings = Settings(f"sqlite:///{tmp_path / 'accounts.db'}", (tmp_path,))
+    bootstrap(settings, tmp_path / "demo.txt")
+    with pytest.raises(ValueError):
+        create_admin("developer", "test-pass-123", settings)
+    create_admin("deployment", "test-pass-123", settings)
+    with pytest.raises(ValueError):
+        create_admin("deployment", "replacement-456", settings)
+    with TestClient(create_app(settings), headers={"X-Requested-With": "ImpactTrace"}) as client:
+        assert client.post("/api/auth/login", json={"username": "deployment", "password": "test-pass-123"}).json()["role"] == "admin"
+        assert client.get("/api/projects").json() == []

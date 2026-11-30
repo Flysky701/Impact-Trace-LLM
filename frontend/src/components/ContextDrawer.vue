@@ -1,189 +1,294 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
-import { api, type Anchor, type AskResponse, type DrawerFocus, type MaintenanceNote } from '../api'
+import { computed, inject, reactive, ref, watch } from 'vue'
+import {
+  api, type AnalysisDetail, type Anchor, type ChatThreadDetail, type DrawerFocus, type MaintenanceNote,
+  type SendChatMessagePayload, type SendChatMessageResponse,
+} from '../api'
+import { createProjectChatCache, loadProjectChats, projectChatCacheKey, refreshProjectChats, runChatAction } from '../projectChats'
 
-const props = defineProps<{
-  projectId: number
-  focus: DrawerFocus
-  notes: MaintenanceNote[]
-}>()
+const props = withDefaults(defineProps<{
+  projectId: number; userId?: number; focus: DrawerFocus; notes: MaintenanceNote[]; canWrite?: boolean
+}>(), { userId: 0 })
+const emit = defineEmits<{ close: []; clearFocus: []; openAnchor: [anchor: Anchor, revision: string]; notesChanged: [] }>()
 
-const emit = defineEmits<{
-  close: []
-  openAnchor: [anchor: Anchor, revision: string]
-  noteCreated: [note: MaintenanceNote]
-}>()
+const kinds: Record<MaintenanceNote['kind'], string> = { issue: '问题', pitfall: '避坑', refactor: '重构', note: '备注' }
+const globalFocus = computed(() => props.focus.repositoryWide)
+const scope = ref<'related' | 'all'>('related')
+const onlyOpen = ref(true)
+const primaryPath = computed(() => props.focus.filePath || props.focus.anchors[0]?.path || '')
+const primaryLine = computed(() => props.focus.lineNumber ?? props.focus.anchors[0]?.line ?? 0)
+const shownNotes = computed(() => props.notes.filter(note => {
+  if (onlyOpen.value && note.resolved) return false
+  if (scope.value === 'all' || globalFocus.value) return true
+  const focus = props.focus
+  if (focus.targetType === 'pr') return note.task_id === focus.taskId
+  if (focus.taskId && note.task_id && note.task_id !== focus.taskId) return false
+  if (focus.relatedNoteIds?.includes(note.id) || note.target_type === focus.targetType && note.target_key === focus.targetKey) return true
+  const path = note.file_path || note.target_key.split('::', 1)[0]
+  if (focus.targetType === 'line') return path === primaryPath.value && note.line_number === primaryLine.value
+  return Boolean(path && (path === primaryPath.value || focus.anchors.some(anchor => anchor.path === path)))
+}))
 
-const matchedNotes = computed(() =>
-  props.notes.filter(n => !n.resolved && (
-    n.target_key === props.focus.targetKey ||
-    props.focus.anchors.some(a => a.path === n.target_key)
-  ))
-)
+const getChat = inject(projectChatCacheKey, createProjectChatCache, true)
+const chat = computed(() => getChat(props.userId, props.projectId))
+const chatDisabled = computed(() => !chat.value.loaded || !!chat.value.pending || !chat.value.canRequest())
+const shownTab = computed(() => globalFocus.value && chat.value.tab === 'details' ? 'chat' : chat.value.tab)
+const messageLog = ref<HTMLElement | null>(null)
+watch(chat, loadProjectChats, { immediate: true })
+watch([messageLog, () => chat.value.activeThread?.id, () => chat.value.activeThread?.messages.length], () => {
+  if (messageLog.value) messageLog.value.scrollTop = messageLog.value.scrollHeight
+}, { flush: 'post' })
 
-const question = ref('')
-const asking = ref(false)
-const askError = ref('')
-const reply = ref<AskResponse | null>(null)
+let noteLink = 0
 
 const showNoteForm = ref(false)
 const savingNote = ref(false)
-const noteForm = reactive({
-  kind: 'pitfall' as 'pitfall' | 'refactor' | 'note',
-  title: '',
-  content: '',
-})
+const noteError = ref('')
+const noteForm = reactive({ kind: 'issue' as MaintenanceNote['kind'], title: '', content: '' })
 
 watch(() => props.focus, () => {
-  question.value = ''
-  askError.value = ''
-  reply.value = null
-  showNoteForm.value = false
-})
+  noteLink++
+  showNoteForm.value = false; noteError.value = ''
+  Object.assign(noteForm, { kind: 'issue', title: '', content: '' })
+  scope.value = globalFocus.value ? 'all' : 'related'
+}, { immediate: true })
 
-const quickPrompts = [
-  '中途报错或取消会发生什么？',
-  '哪些上游环节依赖这里？',
-  '改动这里最需注意什么？',
-]
+const quickPrompts = ['这里负责什么工作？', '哪些上游环节依赖这里？', '改动这里最需注意什么？']
 
-async function ask(preset?: string) {
-  const q = (preset || question.value).trim()
-  if (!q) return
-  question.value = q
-  asking.value = true; askError.value = ''
-  const primary = props.focus.anchors[0]
-  try {
-    reply.value = await api<AskResponse>(`/projects/${props.projectId}/ask`, 'POST', {
-      question: q,
-      revision: props.focus.revision || 'HEAD',
-      target_path: primary?.path || '',
-      target_line: primary?.line || 0,
-      target_label: props.focus.title,
-    })
-  } catch (err) {
-    askError.value = err instanceof Error ? err.message : '提问失败'
-  } finally {
-    asking.value = false
-  }
+function selectThread(event: Event) {
+  const picker = event.target as HTMLSelectElement
+  const id = Number(picker.value)
+  const state = chat.value
+  picker.value = state.activeThread ? String(state.activeThread.id) : ''
+  if (chatDisabled.value || !id || state.activeThread?.id === id) return
+  void runChatAction(state, 'select', async () => {
+    state.activeThread = await api<ChatThreadDetail>(`${state.path}/${id}`)
+  })
 }
 
-async function submitNote() {
-  if (!noteForm.title.trim() || !noteForm.content.trim()) return
-  savingNote.value = true
+function createThread() {
+  if (chatDisabled.value) return
+  const state = chat.value
+  void runChatAction(state, 'create', async () => {
+    const { messages, ...thread } = await api<ChatThreadDetail>(state.path, 'POST', {})
+    state.threads = [thread, ...state.threads]
+    state.activeThread = { ...thread, messages }
+  })
+}
+
+function deleteThread() {
+  const state = chat.value
+  const id = state.activeThread?.id
+  if (chatDisabled.value || id == null) return
+  void runChatAction(state, 'delete', async () => {
+    await api(`${state.path}/${id}`, 'DELETE')
+    state.threads = state.threads.filter(thread => thread.id !== id)
+    state.activeThread = null
+    state.loaded = false
+    if (state.canRequest()) await refreshProjectChats(state)
+    else state.error = '对话已删除，请重新加载列表。'
+  })
+}
+
+function ask(preset?: string) {
+  const state = chat.value
+  const draft = state.draftQuestion
+  const question = (preset ?? draft).trim()
+  if (!question || chatDisabled.value) return
+  const previous = state.activeThread
+  const payload: SendChatMessagePayload = {
+    thread_id: previous?.id ?? null, question, revision: props.focus.revision || 'HEAD',
+    ...(!globalFocus.value && {
+      target_path: primaryPath.value, target_line: primaryLine.value, target_label: props.focus.title.slice(0, 200),
+    }),
+  }
+  const clearSentDraft = !preset || !draft
+  if (preset && clearSentDraft) state.draftQuestion = question
+  const submittedDraft = state.draftQuestion
+  void runChatAction(state, 'send', async () => {
+    const { thread, user_message, assistant_message } = await api<SendChatMessageResponse>(`${state.path}/messages`, 'POST', payload)
+    state.activeThread = { ...thread, messages: [...(previous?.messages ?? []), user_message, assistant_message] }
+    state.threads = [thread, ...state.threads.filter(item => item.id !== thread.id)]
+    if (clearSentDraft && state.draftQuestion === submittedDraft) state.draftQuestion = ''
+    if (state.canRequest()) {
+      try { await refreshProjectChats(state, true) }
+      catch { state.error = '消息已保存，暂时无法更新对话列表。' }
+    }
+  })
+}
+
+async function saveNote(action: () => Promise<unknown>) {
+  if (!props.canWrite || savingNote.value) return
+  const focus = props.focus
+  savingNote.value = true; noteError.value = ''
   try {
-    const created = await api<MaintenanceNote>(`/projects/${props.projectId}/notes`, 'POST', {
-      target_type: props.focus.targetType,
-      target_key: props.focus.targetKey,
-      target_label: props.focus.title,
-      kind: noteForm.kind,
-      title: noteForm.title,
-      content: noteForm.content,
-    })
-    noteForm.title = ''; noteForm.content = ''
-    showNoteForm.value = false
-    emit('noteCreated', created)
+    await action()
+    emit('notesChanged')
   } catch (err) {
-    askError.value = err instanceof Error ? err.message : '保存失败'
+    if (focus === props.focus) noteError.value = err instanceof Error ? err.message : '更新批注失败。'
   } finally {
     savingNote.value = false
   }
 }
+
+function submitNote() {
+  if (!noteForm.title.trim() || !noteForm.content.trim()) return
+  const focus = props.focus
+  void saveNote(async () => {
+    await api(`/projects/${props.projectId}/notes`, 'POST', {
+      target_type: focus.targetType === 'pr' ? 'symbol' : focus.targetType,
+      target_key: focus.targetKey.slice(0, 300),
+      target_label: focus.title.slice(0, 200),
+      kind: noteForm.kind,
+      title: noteForm.title.trim(),
+      content: noteForm.content.trim(),
+      file_path: primaryPath.value,
+      line_number: primaryLine.value,
+      task_id: focus.taskId ?? null,
+    })
+    if (focus === props.focus) {
+      noteForm.title = ''; noteForm.content = ''
+      showNoteForm.value = false
+    }
+  })
+}
+
+function resolveNote(note: MaintenanceNote) {
+  void saveNote(() => api(`/projects/${props.projectId}/notes/${note.id}`, 'PATCH', { resolved: !note.resolved }))
+}
+
+function deleteNote(note: MaintenanceNote) {
+  void saveNote(() => api(`/projects/${props.projectId}/notes/${note.id}`, 'DELETE'))
+}
+
+async function openNote(note: MaintenanceNote) {
+  if (!note.file_path) return
+  const request = ++noteLink
+  const focus = props.focus
+  let revision = scope.value === 'related' ? focus.revision : 'HEAD'
+  if (note.task_id && (scope.value === 'all' || note.task_id !== focus.taskId || focus.targetType === 'pr')) {
+    try {
+      const detail = await api<AnalysisDetail>(`/projects/${props.projectId}/analyses/${note.task_id}`)
+      const oldFile = detail.result.fileChanges.some(file =>
+        file.status === 'deleted' && file.path === note.file_path || file.oldPath === note.file_path && file.path !== note.file_path)
+      revision = oldFile ? detail.base_sha : detail.head_sha
+    } catch (err) {
+      if (request === noteLink) noteError.value = err instanceof Error ? err.message : '无法定位批注关联的版本。'
+      return
+    }
+  }
+  if (request !== noteLink) return
+  emit('openAnchor', { path: note.file_path, line: note.line_number || 1, label: note.title }, revision)
+}
 </script>
 
 <template>
-  <aside class="inspector-drawer" aria-label="代码与上下文面板">
-    <div class="drawer-top">
+  <aside class="inspector-drawer" aria-label="问答与批注面板">
+    <header class="drawer-top">
       <div>
         <h3>{{ focus.title }}</h3>
-        <span class="muted">{{ focus.subtitle }}</span>
+        <span v-if="focus.subtitle" class="muted">{{ focus.subtitle }}</span>
       </div>
       <button type="button" class="icon-close" aria-label="关闭详情抽屉" @click="emit('close')">✕</button>
-    </div>
+    </header>
 
-    <div class="drawer-body">
-      <section class="drawer-block">
-        <div class="block-label">实现说明</div>
-        <p class="drawer-text">{{ focus.howPlain }}</p>
+    <nav class="drawer-tabs pill-group" aria-label="问答与批注页签">
+      <button type="button" class="tab-pill" :class="{ active: shownTab === 'chat' }" :aria-pressed="shownTab === 'chat'" @click="chat.tab = 'chat'">对话问答</button>
+      <button type="button" class="tab-pill" :class="{ active: shownTab === 'notes' }" :aria-pressed="shownTab === 'notes'" @click="chat.tab = 'notes'">问题批注 ({{ shownNotes.length }})</button>
+      <button v-if="!globalFocus" type="button" class="tab-pill" :class="{ active: shownTab === 'details' }" :aria-pressed="shownTab === 'details'" @click="chat.tab = 'details'">当前详情</button>
+    </nav>
 
+    <div class="drawer-body" :class="{ 'drawer-body-chat': shownTab === 'chat' }">
+      <section v-if="shownTab === 'details'" class="drawer-block" aria-label="当前详情">
+        <p v-if="focus.howPlain" class="drawer-text">{{ focus.howPlain }}</p>
+        <p v-else-if="!focus.anchors.length" class="muted">当前上下文没有更多详情。</p>
         <div v-if="focus.anchors.length" class="row-gap">
-          <button
-            v-for="(anc, idx) in focus.anchors"
-            :key="idx"
-            type="button"
-            class="code-chip"
-            @click="emit('openAnchor', anc, focus.revision)"
-          >
-            {{ anc.path.split('/').pop() }}:L{{ anc.line }}{{ anc.end && anc.end !== anc.line ? `–${anc.end}` : '' }}
+          <button v-for="(anchor, index) in focus.anchors" :key="index" type="button" class="code-chip"
+            @click="emit('openAnchor', anchor, focus.revision)">
+            {{ anchor.path }}:L{{ anchor.line }}{{ anchor.end && anchor.end !== anchor.line ? `–${anchor.end}` : '' }}
           </button>
         </div>
       </section>
 
-      <section class="drawer-block">
-        <div class="row-between">
-          <span class="block-label">关联便签 ({{ matchedNotes.length }})</span>
-          <button type="button" class="btn btn-sm" @click="showNoteForm = !showNoteForm">
-            {{ showNoteForm ? '收起' : '+ 便签' }}
-          </button>
-        </div>
-
-        <form v-if="showNoteForm" class="stack-sm" style="margin-top: 8px" @submit.prevent="submitNote">
-          <select v-model="noteForm.kind" name="noteKind">
-            <option value="pitfall">避坑</option>
-            <option value="refactor">重构</option>
-            <option value="note">备注</option>
+      <section v-else-if="shownTab === 'chat'" class="drawer-chat" aria-label="对话问答">
+        <div class="chat-toolbar">
+          <select aria-label="选择对话" :value="chat.activeThread?.id ?? ''" :disabled="chatDisabled || !chat.threads.length" @change="selectThread">
+            <option v-if="!chat.activeThread" value="" disabled>{{ chat.threads.length ? '选择对话' : '暂无对话' }}</option>
+            <option v-for="thread in chat.threads" :key="thread.id" :value="thread.id">{{ thread.title }}</option>
           </select>
-          <input v-model="noteForm.title" name="noteTitle" required placeholder="便签标题" />
-          <textarea v-model="noteForm.content" name="noteContent" rows="2" required placeholder="具体注意事项"></textarea>
-          <button type="submit" class="btn btn-primary btn-sm" :disabled="savingNote">保存</button>
-        </form>
-
-        <div v-for="note in matchedNotes" :key="note.id" class="drawer-note">
-          <strong>{{ note.title }}</strong>
-          <p>{{ note.content }}</p>
+          <button type="button" class="btn btn-sm" :disabled="chatDisabled" @click="createThread">+ 新建对话</button>
+          <button type="button" class="btn btn-sm" :disabled="chatDisabled || !chat.activeThread" @click="deleteThread">删除对话</button>
+        </div>
+        <div v-if="chat.error" class="alert-bar err" role="alert">
+          {{ chat.error }}
+          <button v-if="!chat.loaded" type="button" class="btn btn-sm" @click="loadProjectChats(chat)">重试加载</button>
+        </div>
+        <div ref="messageLog" class="chat-messages" role="log" aria-label="对话记录">
+          <p v-if="chat.pending === 'load'" class="muted" role="status">正在加载对话…</p>
+          <p v-else-if="chat.loaded && !chat.activeThread?.messages.length" class="muted">发送问题，开始对话。</p>
+          <article v-for="message in chat.activeThread?.messages ?? []" :key="message.id" class="chat-message"
+            :class="message.role === 'user' ? 'chat-question' : 'qa-answer'" :aria-label="message.role === 'user' ? '你的问题' : '助手回答'">
+            <span v-if="message.role === 'user' && message.meta.targetLabel" class="badge badge-blue">{{ message.meta.targetLabel }}</span>
+            <p>{{ message.content }}</p>
+            <ul v-if="message.meta.keyPoints?.length"><li v-for="(point, index) in message.meta.keyPoints" :key="index">{{ point }}</li></ul>
+            <div v-if="message.meta.anchors?.length" class="row-gap">
+              <button v-for="(anchor, index) in message.meta.anchors" :key="index" type="button" class="code-chip"
+                @click="emit('openAnchor', anchor, message.meta.revision || 'HEAD')">{{ anchor.path }}:L{{ anchor.line }}</button>
+            </div>
+          </article>
+        </div>
+        <div class="chat-compose">
+          <div v-if="!globalFocus" class="chat-context">
+            <span>当前上下文：{{ focus.title }}</span>
+            <button type="button" class="btn btn-sm" @click="emit('clearFocus')">× 切回全仓</button>
+          </div>
+          <div class="prompt-chips">
+            <button v-for="prompt in quickPrompts" :key="prompt" type="button" class="chip-btn" :disabled="chatDisabled" @click="ask(prompt)">{{ prompt }}</button>
+          </div>
+          <form class="ask-inline" @submit.prevent="ask()">
+            <input v-model="chat.draftQuestion" name="drawerQuestion" aria-label="问题" maxlength="1500" :placeholder="globalFocus ? '提问整个仓库…' : '提问当前上下文…'" />
+            <button type="submit" class="btn btn-primary btn-sm" :disabled="chatDisabled || !chat.draftQuestion.trim()">{{ chat.pending === 'send' ? '正在提问…' : '提问' }}</button>
+          </form>
         </div>
       </section>
 
-      <section class="drawer-block">
-        <div class="block-label">上下文追问</div>
-        <div class="prompt-chips">
-          <button
-            v-for="qp in quickPrompts"
-            :key="qp"
-            type="button"
-            class="chip-btn"
-            :disabled="asking"
-            @click="ask(qp)"
-          >
-            {{ qp }}
-          </button>
+      <section v-else class="drawer-block" aria-label="问题批注">
+        <div class="row-between">
+          <h4 class="block-label">批注（{{ shownNotes.length }}）</h4>
+          <button v-if="canWrite" type="button" class="btn btn-sm" @click="showNoteForm = !showNoteForm">{{ showNoteForm ? '收起' : '+ 新建批注' }}</button>
         </div>
-        <form class="ask-inline" @submit.prevent="ask()">
-          <input v-model="question" name="drawerQuestion" placeholder="提问此模块或步骤…" />
-          <button type="submit" class="btn btn-primary btn-sm" :disabled="asking || !question.trim()">
-            {{ asking ? '…' : '提问' }}
-          </button>
-        </form>
-
-        <div v-if="askError" class="alert-bar err" style="margin-top: 8px">{{ askError }}</div>
-
-        <div v-if="reply" class="qa-answer">
-          <p>{{ reply.answer }}</p>
-          <ul v-if="reply.keyPoints.length">
-            <li v-for="(pt, idx) in reply.keyPoints" :key="idx">{{ pt }}</li>
-          </ul>
-          <div v-if="reply.anchors.length" class="row-gap">
-            <button
-              v-for="(anc, idx) in reply.anchors"
-              :key="idx"
-              type="button"
-              class="code-chip"
-              @click="emit('openAnchor', anc, focus.revision)"
-            >
-              {{ anc.path.split('/').pop() }}:L{{ anc.line }}
-            </button>
+        <div class="row-between">
+          <div class="pill-group" aria-label="批注范围">
+            <button type="button" class="tab-pill" :class="{ active: scope === 'related' }" :aria-pressed="scope === 'related'" :disabled="globalFocus" @click="scope = 'related'">当前关联</button>
+            <button type="button" class="tab-pill" :class="{ active: scope === 'all' }" :aria-pressed="scope === 'all'" @click="scope = 'all'">全仓批注</button>
           </div>
+          <label class="check-inline"><input v-model="onlyOpen" type="checkbox" />仅看未解决</label>
         </div>
+        <form v-if="showNoteForm && canWrite" class="stack-sm" aria-label="新建批注" @submit.prevent="submitNote">
+          <label>类型<select v-model="noteForm.kind" name="noteKind">
+            <option v-for="(label, kind) in kinds" :key="kind" :value="kind">{{ label }}</option>
+          </select></label>
+          <label>标题<input v-model="noteForm.title" name="noteTitle" required maxlength="200" /></label>
+          <label>内容<textarea v-model="noteForm.content" name="noteContent" rows="3" required maxlength="4000"></textarea></label>
+          <button type="submit" class="btn btn-primary btn-sm" :disabled="savingNote">保存批注</button>
+        </form>
+        <p v-if="noteError" class="alert-bar err" role="alert">{{ noteError }}</p>
+        <p v-if="!shownNotes.length" class="muted">当前范围没有批注。</p>
+        <article v-for="note in shownNotes" :key="note.id" class="drawer-note">
+          <div class="row-between">
+            <strong>{{ note.title }}</strong>
+            <span class="badge" :class="{ 'badge-red': note.kind === 'issue' && !note.resolved }">{{ kinds[note.kind] }}</span>
+          </div>
+          <p>{{ note.content }}</p>
+          <div class="row-gap">
+            <small class="muted">{{ note.author_username }} · {{ note.resolved ? '已解决' : '未解决' }}</small>
+            <button v-if="note.file_path" class="code-chip" type="button" @click="openNote(note)">{{ note.file_path }}{{ note.line_number ? `:L${note.line_number}` : '' }}</button>
+          </div>
+          <div v-if="canWrite" class="row-gap">
+            <button class="btn btn-sm" type="button" :disabled="savingNote" @click="resolveNote(note)">{{ note.resolved ? '重新打开' : '标记已解决' }}</button>
+            <button class="btn btn-sm" type="button" :disabled="savingNote" @click="deleteNote(note)">删除</button>
+          </div>
+        </article>
       </section>
     </div>
   </aside>

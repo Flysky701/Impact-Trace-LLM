@@ -4,29 +4,36 @@ import { api, type Commit, type CommitDetail, type GitStatus } from '../api'
 
 const props = defineProps<{
   projectId: number
-  isDeveloper: boolean
+  canWrite: boolean
+  canPreview?: boolean
   gitStatus: GitStatus | null
   commits: Commit[]
   totalCommits: number
   offset: number
+  initialPane?: 'changes' | 'commits'
 }>()
 
 const emit = defineEmits<{
   statusChanged: []
   committed: []
+  branchChanged: []
   paginate: [delta: number]
   openSource: [path: string, rev: string]
   reviewRefs: [baseRef: string, headRef: string, title: string]
+  previewWorktree: []
   error: [err: unknown]
 }>()
 
-const paneMode = ref<'changes' | 'commits'>('changes')
+const paneMode = ref<'changes' | 'commits'>(props.initialPane || 'changes')
 const commitMessage = ref('')
+const branchName = ref('')
+const creatingBranch = ref(false)
 const busy = ref(false)
 
 const selectedFile = ref<{ path: string; staged: boolean } | null>(null)
 const fileDiffText = ref('')
 const selectedCommit = ref<CommitDetail | null>(null)
+let diffRequest = 0
 
 const unstagedAll = computed(() => [
   ...(props.gitStatus?.unstaged || []),
@@ -38,15 +45,17 @@ const changeCount = computed(() =>
 )
 
 async function loadWorktreeDiff(path: string, staged: boolean) {
+  const request = ++diffRequest
   selectedFile.value = { path, staged }
   selectedCommit.value = null
+  fileDiffText.value = ''
   try {
     const res = await api<{ diff: string }>(
       `/projects/${props.projectId}/git/diff?file=${encodeURIComponent(path)}&staged=${staged}`,
     )
-    fileDiffText.value = res.diff
+    if (request === diffRequest) fileDiffText.value = res.diff
   } catch (err) {
-    emit('error', err)
+    if (request === diffRequest) emit('error', err)
   }
 }
 
@@ -69,9 +78,10 @@ watch(
       const first = st.staged[0] ? { path: st.staged[0].path, staged: true }
         : unstagedAll.value[0] ? { path: unstagedAll.value[0].path, staged: false }
         : null
-      if (first && (!selectedFile.value || selectedFile.value.path !== first.path)) {
+      if (first && (!selectedFile.value || selectedFile.value.path !== first.path || selectedFile.value.staged !== first.staged)) {
         loadWorktreeDiff(first.path, first.staged)
       } else if (!first) {
+        diffRequest++
         selectedFile.value = null
         fileDiffText.value = ''
       }
@@ -80,7 +90,24 @@ watch(
   { immediate: true },
 )
 
+watch(() => props.commits[0]?.sha, sha => {
+  if (sha && paneMode.value === 'commits' && !selectedCommit.value) loadCommitDetail(sha)
+}, { immediate: true })
+
+async function createBranch() {
+  if (!props.canWrite || busy.value || !branchName.value.trim()) return
+  busy.value = true
+  try {
+    await api(`/projects/${props.projectId}/git/branches`, 'POST', { name: branchName.value.trim() })
+    creatingBranch.value = false
+    branchName.value = ''
+    emit('branchChanged')
+  } catch (err) { emit('error', err) }
+  finally { busy.value = false }
+}
+
 async function stage(files: string[], all = false) {
+  if (!props.canWrite || busy.value) return
   busy.value = true
   try {
     await api(`/projects/${props.projectId}/git/stage`, 'POST', { files, all })
@@ -90,6 +117,7 @@ async function stage(files: string[], all = false) {
 }
 
 async function unstage(files: string[], all = false) {
+  if (!props.canWrite || busy.value) return
   busy.value = true
   try {
     await api(`/projects/${props.projectId}/git/unstage`, 'POST', { files, all })
@@ -99,7 +127,7 @@ async function unstage(files: string[], all = false) {
 }
 
 async function submitCommit() {
-  if (!commitMessage.value.trim()) return
+  if (!props.canWrite || busy.value || !props.gitStatus?.staged.length || !commitMessage.value.trim()) return
   busy.value = true
   try {
     const detail = await api<CommitDetail>(`/projects/${props.projectId}/git/commit`, 'POST', {
@@ -115,6 +143,11 @@ async function submitCommit() {
 
 function switchPane(mode: 'changes' | 'commits') {
   paneMode.value = mode
+  if (mode === 'changes' && !selectedFile.value) {
+    const staged = props.gitStatus?.staged[0]
+    const first = staged ?? unstagedAll.value[0]
+    if (first) void loadWorktreeDiff(first.path, Boolean(staged))
+  }
   if (mode === 'commits' && !selectedCommit.value && props.commits[0]) {
     loadCommitDetail(props.commits[0].sha)
   }
@@ -133,8 +166,8 @@ function parseDiffLines(raw: string) {
   })
 }
 
-const statusShort: Record<string, string> = {
-  added: 'A', modified: 'M', deleted: 'D', renamed: 'R', untracked: 'U',
+const statusLabel: Record<GitStatus['staged'][number]['status'], string> = {
+  added: '新增', modified: '修改', deleted: '删除', renamed: '重命名', untracked: '未跟踪',
 }
 </script>
 
@@ -151,28 +184,36 @@ const statusShort: Record<string, string> = {
       </div>
 
       <template v-if="paneMode === 'changes'">
-        <form v-if="isDeveloper" class="git-commit-box" @submit.prevent="submitCommit">
+        <div v-if="gitStatus" class="branch-tools stack-sm">
+          <div class="row-between">
+            <span>当前分支 <strong>{{ gitStatus.branch }}</strong></span>
+            <button v-if="canWrite" type="button" class="link-xs" :disabled="busy" @click="creatingBranch = !creatingBranch">
+              {{ creatingBranch ? '取消' : '新建功能分支' }}
+            </button>
+          </div>
+          <form v-if="canWrite && creatingBranch" @submit.prevent="createBranch">
+            <label>新分支名称<input v-model.trim="branchName" name="branchName" maxlength="200" placeholder="feature/account-sync" required /></label>
+            <small>从当前提交创建分支，已暂存和未暂存的改动都会保留。</small>
+            <button class="btn btn-sm" :disabled="busy || !branchName">创建并切换</button>
+          </form>
+          <button v-if="(canPreview ?? canWrite) && changeCount" type="button" class="btn btn-primary" @click="emit('previewWorktree')">预览工作区拓扑影响 →</button>
+        </div>
+        <form v-if="canWrite" class="git-commit-box" @submit.prevent="submitCommit">
           <textarea
             v-model="commitMessage"
             name="commitMessage"
+            aria-label="提交说明"
             rows="2"
-            placeholder="输入提交说明 (Commit Message)…"
+            placeholder="输入提交说明…"
           ></textarea>
           <div class="row-between">
-            <button
-              type="button"
-              class="btn btn-sm"
-              :disabled="!changeCount"
-              @click="emit('reviewRefs', 'HEAD', 'WORKTREE', '审阅工作区改动')"
-            >
-              影响审阅 →
-            </button>
+            <small class="muted">先暂存文件，提交后可发起合并请求。</small>
             <button
               type="submit"
               class="btn btn-primary btn-sm"
               :disabled="busy || !commitMessage.trim() || !(gitStatus?.staged.length)"
             >
-              提交暂存 ({{ gitStatus?.staged.length || 0 }})
+              提交暂存文件 ({{ gitStatus?.staged.length || 0 }})
             </button>
           </div>
         </form>
@@ -182,20 +223,21 @@ const statusShort: Record<string, string> = {
             <div class="git-group-head">
               <span>暂存区 ({{ gitStatus?.staged.length || 0 }})</span>
               <button
-                v-if="isDeveloper && gitStatus?.staged.length"
+                v-if="canWrite && gitStatus?.staged.length"
                 type="button"
                 class="link-xs"
+                :disabled="busy"
                 @click="unstage([], true)"
               >
-                全部取消
+                全部取消暂存
               </button>
             </div>
             <div v-for="item in gitStatus?.staged || []" :key="'s-' + item.path" class="git-file-row" :class="{ active: selectedFile?.path === item.path && selectedFile?.staged }">
               <button type="button" class="git-file-btn" @click="loadWorktreeDiff(item.path, true)">
-                <span class="st-badge" :class="item.status">{{ statusShort[item.status] || 'M' }}</span>
+                <span class="st-badge">{{ statusLabel[item.status] }}</span>
                 <span class="git-fname" :title="item.path">{{ item.path }}</span>
               </button>
-              <button v-if="isDeveloper" type="button" class="icon-action" title="取消暂存" @click="unstage([item.path])">−</button>
+              <button v-if="canWrite" type="button" class="icon-action" title="取消暂存" :disabled="busy" @click="unstage([item.path])">−</button>
             </div>
           </div>
 
@@ -203,9 +245,10 @@ const statusShort: Record<string, string> = {
             <div class="git-group-head">
               <span>未暂存 ({{ unstagedAll.length }})</span>
               <button
-                v-if="isDeveloper && unstagedAll.length"
+                v-if="canWrite && unstagedAll.length"
                 type="button"
                 class="link-xs"
+                :disabled="busy"
                 @click="stage([], true)"
               >
                 全部暂存
@@ -213,10 +256,10 @@ const statusShort: Record<string, string> = {
             </div>
             <div v-for="item in unstagedAll" :key="'u-' + item.path" class="git-file-row" :class="{ active: selectedFile?.path === item.path && !selectedFile?.staged }">
               <button type="button" class="git-file-btn" @click="loadWorktreeDiff(item.path, false)">
-                <span class="st-badge" :class="item.status">{{ statusShort[item.status] || 'M' }}</span>
+                <span class="st-badge">{{ statusLabel[item.status] }}</span>
                 <span class="git-fname" :title="item.path">{{ item.path }}</span>
               </button>
-              <button v-if="isDeveloper" type="button" class="icon-action" title="暂存文件" @click="stage([item.path])">＋</button>
+              <button v-if="canWrite" type="button" class="icon-action" title="暂存文件" :disabled="busy" @click="stage([item.path])">＋</button>
             </div>
 
             <div v-if="!changeCount" class="empty-box">工作区干净，无未提交改动</div>
@@ -254,8 +297,8 @@ const statusShort: Record<string, string> = {
       <template v-if="paneMode === 'changes' && selectedFile">
         <div class="code-box-head">
           <div class="row-gap">
-            <span class="badge" :class="selectedFile.staged ? 'badge-green' : 'badge-amber'">
-              {{ selectedFile.staged ? '暂存区 Diff' : '工作区 Diff' }}
+            <span class="badge">
+              {{ selectedFile.staged ? '暂存区差异' : '工作区差异' }}
             </span>
             <code class="mono-path">{{ selectedFile.path }}</code>
           </div>
@@ -274,12 +317,12 @@ const statusShort: Record<string, string> = {
           <div class="row-between">
             <h3>{{ selectedCommit.subject }}</h3>
             <button
-              v-if="selectedCommit.parents.length && isDeveloper"
+              v-if="selectedCommit.parents.length && (canPreview ?? canWrite)"
               type="button"
-              class="btn btn-sm"
-              @click="emit('reviewRefs', selectedCommit.parents[0], selectedCommit.sha, `审阅提交：${selectedCommit.subject}`)"
+              class="btn btn-primary btn-sm"
+              @click="emit('reviewRefs', selectedCommit.parents[0], selectedCommit.sha, selectedCommit.subject)"
             >
-              影响审阅 →
+              发起合并请求
             </button>
           </div>
           <p v-if="selectedCommit.body" class="commit-body">{{ selectedCommit.body }}</p>
@@ -298,13 +341,13 @@ const statusShort: Record<string, string> = {
           <details v-for="f in selectedCommit.files" :key="f.path" class="commit-file-block" open>
             <summary>
               <div class="row-gap">
-                <span class="st-badge" :class="f.status">{{ statusShort[f.status] || 'M' }}</span>
+                <span class="st-badge">{{ statusLabel[f.status] }}</span>
                 <code>{{ f.path }}</code>
               </div>
               <div class="row-gap">
                 <em class="plus">+{{ f.additions }}</em>
                 <em class="minus">-{{ f.deletions }}</em>
-                <button type="button" class="btn btn-sm" @click.stop="emit('openSource', f.path, selectedCommit.sha)">源码</button>
+                <button type="button" class="btn btn-sm" @click.stop="emit('openSource', f.path, f.status === 'deleted' ? selectedCommit.parents[0] : selectedCommit.sha)">源码</button>
               </div>
             </summary>
             <div v-if="f.diff" class="diff-scroll compact">
@@ -315,8 +358,16 @@ const statusShort: Record<string, string> = {
       </template>
 
       <div v-else class="empty-box large">
-        {{ paneMode === 'changes' ? '选择左侧变更文件查看 Diff' : '选择左侧提交记录查看详情与差异' }}
+        {{ paneMode === 'changes' ? '选择左侧变更文件查看差异' : '选择左侧提交记录查看详情与差异' }}
       </div>
     </section>
   </div>
 </template>
+
+<style scoped>
+.branch-tools { padding: 12px 14px; border-bottom: 1px solid var(--border-soft); }
+.branch-tools strong { font-family: var(--mono); overflow-wrap: anywhere; }
+.branch-tools form { display: grid; justify-items: start; gap: 8px; margin-top: 12px; }
+.branch-tools label { width: 100%; }
+.branch-tools small { color: var(--muted); }
+</style>

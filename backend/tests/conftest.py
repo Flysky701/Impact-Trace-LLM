@@ -1,6 +1,7 @@
 import subprocess
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -8,6 +9,14 @@ from app.config import Settings
 from app.main import create_app
 from app.models import User
 from app.security import PASSWORDS
+
+
+@pytest.fixture(autouse=True)
+def block_external_http(monkeypatch):
+    def blocked(_transport, request):
+        pytest.fail(f"Tests must mock outbound HTTP requests ({request.method} {request.url.host})")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", blocked)
 
 
 @pytest.fixture
@@ -36,7 +45,7 @@ def repository(tmp_path):
 def app(tmp_path, repository):
     instance = create_app(Settings("sqlite://", (tmp_path,), frontend_dist=tmp_path / "no-build"))
     with instance.state.sessions() as db:
-        for name, role in (("dev", "developer"), ("review", "reviewer"), ("other", "developer")):
+        for name, role in (("dev", "developer"), ("review", "reviewer"), ("other", "user")):
             db.add(User(username=name, password_hash=PASSWORDS.hash("testing-password"), role=role))
         db.commit()
     return instance
@@ -46,6 +55,14 @@ def app(tmp_path, repository):
 def client(app):
     with TestClient(app, headers={"X-Requested-With": "ImpactTrace"}) as test_client:
         yield test_client
+
+
+@pytest.fixture
+def admin(app):
+    with app.state.sessions() as db:
+        db.add(User(username="admin", password_hash=PASSWORDS.hash("testing-password"), role="admin"))
+        db.commit()
+    return "admin"
 
 
 def login(client, username="dev"):

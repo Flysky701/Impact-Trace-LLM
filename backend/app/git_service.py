@@ -5,19 +5,25 @@ import subprocess
 from pathlib import Path
 
 MAX_SOURCE_BYTES = 1024 * 1024
+MAX_PDF_BYTES = 16 * 1024 * 1024
+MAX_PR_DIFF_CHARS = 20000
 
 
 class RepositoryError(ValueError):
     pass
 
 
-def git(path, *args, check=True):
+def git(path, *args, check=True, timeout=15, noninteractive=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    process_options = {}
+    if noninteractive:
+        env["SSH_ASKPASS_REQUIRE"] = "never"
+        process_options.update(stdin=subprocess.DEVNULL, start_new_session=os.name != "nt")
     try:
         result = subprocess.run(
             ["git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "-C", str(path), *args],
-            capture_output=True, timeout=15, env=env, check=False,
+            capture_output=True, timeout=timeout, env=env, check=False, **process_options,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RepositoryError("Git 不可用或读取超时，请检查本机环境。") from exc
@@ -50,10 +56,40 @@ def repository_path(value, roots):
     return path
 
 
+def common_git_directory(path: Path) -> Path:
+    git_dir = path / ".git"
+    if git_dir.is_dir() and not (git_dir / "commondir").exists():
+        return git_dir.resolve()
+    directory = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return Path(os.fsdecode(directory.rstrip(b"\r\n"))).resolve()
+
+
+def same_directory(first: Path, second: Path) -> bool:
+    if first == second:
+        return True
+    try:
+        return first.samefile(second)
+    except OSError:
+        return False
+
+
+def valid_revision(revision: str) -> bool:
+    return not revision.startswith("-") and bool(re.fullmatch(r"[\w./~^@{}-]{1,200}", revision))
+
+
 def resolve_revision(path, revision):
-    if not re.fullmatch(r"[A-Za-z0-9_./~^@{}-]{1,200}", revision) or revision.startswith("-"):
+    if not valid_revision(revision):
         raise RepositoryError("提交引用格式无效。")
     return git(path, "rev-parse", "--verify", "--end-of-options", revision + "^{commit}").decode().strip()
+
+
+def create_branch(path, name):
+    name = name.strip()
+    if (not re.fullmatch(r"[\w./-]{1,200}", name) or name.startswith("-")
+            or git(path, "check-ref-format", "--branch", name, check=False).returncode):
+        raise RepositoryError("分支名可使用字母、数字、短横线、下划线、点和斜杠，请检查名称。")
+    git(path, "switch", "-c", name)
+    return {"name": name}
 
 
 def refs(path):
@@ -63,11 +99,11 @@ def refs(path):
 
     branch_raw = git(
         path, "for-each-ref", "--sort=-committerdate",
-        "--format=%(refname:short)%00%(objectname)%00%(committerdate:short)%00%(subject)",
+        "--format=%(refname:short)%00%(objectname)%00%(committerdate:short)%00%(subject)%00%(refname:strip=2)",
         "refs/heads",
     ).decode("utf-8", errors="replace")
     branches = []
-    for row in branch_raw.splitlines():
+    for row in branch_raw.split("\n"):
         if not row.strip():
             continue
         name, sha, date, subject = (row.split("\0") + ["", "", "", ""])[:4]
@@ -78,22 +114,56 @@ def refs(path):
 
     tag_raw = git(
         path, "for-each-ref", "--sort=-creatordate",
-        "--format=%(refname:short)%00%(objectname:short)%00%(creatordate:short)",
+        "--format=%(refname:short)%00%(objectname:short)%00%(creatordate:short)%00%(refname:strip=2)",
         "refs/tags",
     ).decode("utf-8", errors="replace")
     tags = []
-    for row in tag_raw.splitlines()[:50]:
+    for row in tag_raw.split("\n")[:50]:
         if not row.strip():
             continue
         name, short_sha, date = (row.split("\0") + ["", "", ""])[:3]
         tags.append({"name": name, "short_sha": short_sha, "date": date})
+
+    ambiguous = {row.rsplit("\0", 1)[-1] for row in (branch_raw + tag_raw).split("\n")}
+    remote_raw = git(
+        path, "for-each-ref", "--sort=-committerdate",
+        "--format=%(refname:strip=2)%00%(objectname)%00%(committerdate:short)%00%(subject)%00%(symref)",
+        "refs/remotes/origin",
+    ).decode("utf-8", errors="replace")
+    remote_branches = []
+    for row in remote_raw.split("\n"):
+        if not row:
+            continue
+        name, sha, date, subject, symbolic = row.split("\0", 4)
+        if symbolic or name in ambiguous or not valid_revision(name):
+            continue
+        remote_branches.append({"name": name, "sha": sha, "short_sha": sha[:7], "date": date,
+                                "subject": subject, "current": False})
 
     return {
         "current_branch": current_branch,
         "head_sha": head_sha,
         "branches": branches,
         "tags": tags,
+        "has_origin": has_origin(path),
+        "remote_branches": remote_branches,
     }
+
+
+def has_origin(path) -> bool:
+    return git(path, "remote", "get-url", "origin", check=False).returncode == 0
+
+
+def fetch_origin(path):
+    if not has_origin(path):
+        raise RepositoryError("仓库尚未配置 origin，请联系管理员配置服务器工作副本。")
+    result = git(path, "-c", "credential.interactive=false", "fetch", "--no-tags", "--no-prune-tags",
+                 "--no-recurse-submodules", "--no-auto-maintenance", "--no-write-fetch-head", "--prune",
+                 "--refmap=", "origin", "+refs/heads/*:refs/remotes/origin/*", check=False,
+                 timeout=120, noninteractive=True)
+    if result.returncode:
+        raise RepositoryError("无法同步 origin，请检查服务器仓库的远端配置和访问权限。")
+    return refs(path)
 
 
 def history(path, revision="HEAD", offset=0, limit=20):
@@ -191,6 +261,64 @@ def _split_git_patches(patch_text: str) -> dict[str, str]:
     return result
 
 
+def pull_request_revisions(path, base_ref: str, head_ref: str) -> tuple[str, str, str]:
+    if "WORKTREE" in (base_ref, head_ref):
+        raise RepositoryError("Pull Request 必须选择两个已提交的版本，不能使用工作区快照。")
+    base_tip = resolve_revision(path, base_ref)
+    head = resolve_revision(path, head_ref)
+    ancestor = git(path, "merge-base", base_tip, head, check=False)
+    if ancestor.returncode == 1:
+        raise RepositoryError("目标与来源没有共同的提交祖先，无法创建 Pull Request。")
+    if ancestor.returncode != 0:
+        raise RepositoryError("无法确定目标与来源的共同提交祖先。")
+    return ancestor.stdout.decode("ascii").strip(), head, base_tip
+
+
+def pull_request_files(path, base_sha: str, head_sha: str) -> list[dict]:
+    diff_args = ("--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+                 "--submodule=short", "--find-renames", "-l0")
+    changes = iter(git(path, "diff", *diff_args, "--name-status", "-z", base_sha, head_sha, "--")
+                   .decode("utf-8", errors="replace").split("\0"))
+    raw = git(path, "diff", *diff_args, "--numstat", "-z", "--patch", "--unified=3",
+              "--src-prefix=a/", "--dst-prefix=b/", base_sha, head_sha, "--")
+    if not raw:
+        return []
+    stats, _, patch_text = raw.partition(b"\0\0diff --git ")
+    patches = iter(re.split(rb"(?m)^diff --git ", b"diff --git " + patch_text)[1:] if patch_text else [])
+    records = iter(stats.decode("utf-8", errors="replace").split("\0"))
+    files = []
+    for entry in records:
+        if not entry:
+            continue
+        additions, deletions, filepath = entry.split("\t", 2)
+        old_path = None
+        if not filepath:
+            old_path, filepath = next(records), next(records)
+        code = next(changes)[0]
+        if old_path is not None:
+            next(changes)
+        next(changes)
+        # Git emits a deletion and an addition patch for a type change at one path.
+        patch_sections = [next(patches, b"") for _ in range(2 if code == "T" else 1)]
+        patch = b"".join(b"diff --git " + section for section in patch_sections if section)
+        patch = patch.decode("utf-8", errors="replace").rstrip("\n")
+        file = {
+            "path": filepath,
+            "status": _status_word(code),
+            "additions": int(additions) if additions.isdigit() else 0,
+            "deletions": int(deletions) if deletions.isdigit() else 0,
+            "diff": patch[:MAX_PR_DIFF_CHARS],
+        }
+        if old_path is not None:
+            file["oldPath"] = old_path
+        if additions == "-" and deletions == "-":
+            file["binary"] = True
+        if len(patch) > MAX_PR_DIFF_CHARS:
+            file["diffTruncated"] = True
+        files.append(file)
+    return files
+
+
 def worktree_status(path):
     info = refs(path)
     raw = git(path, "status", "--porcelain=v1", "-z", "-uall")
@@ -232,15 +360,20 @@ def _status_word(code: str) -> str:
 def worktree_diff(path, filename: str, staged: bool = False) -> dict:
     clean = _validate_relpath(filename)
     root = Path(path).resolve()
+    pathspec = f":(literal){clean}"
+    options = ("--no-ext-diff", "--no-textconv", "--unified=3", "--", pathspec)
     if staged:
-        out = git(path, "diff", "--cached", "--unified=3", "--", clean).decode("utf-8", errors="replace")
+        out = git(path, "diff", "--cached", *options).decode("utf-8", errors="replace")
         return {"path": clean, "staged": True, "diff": out[:20000]}
 
-    out = git(path, "diff", "--unified=3", "--", clean).decode("utf-8", errors="replace")
+    out = git(path, "diff", *options).decode("utf-8", errors="replace")
     if out.strip():
         return {"path": clean, "staged": False, "diff": out[:20000]}
 
     # Untracked file preview as unified addition diff
+    entries = git(path, "ls-files", "--others", "--exclude-standard", "-z", "--", pathspec)
+    if clean.encode("utf-8") not in entries.split(b"\0"):
+        return {"path": clean, "staged": False, "diff": ""}
     target = root / clean
     if target.is_file() and not target.is_symlink() and target.resolve().is_relative_to(root):
         if target.stat().st_size > MAX_SOURCE_BYTES:
@@ -278,14 +411,19 @@ def unstage_files(path, files: list[str] | None = None, all_changes: bool = Fals
     return worktree_status(path)
 
 
-def create_commit(path, message: str):
+def create_commit(path, message: str, *, identity: tuple[str, str] | None = None):
     msg = (message or "").strip()
     if not msg:
         raise RepositoryError("请填写提交说明（Commit Message）。")
     has_staged = git(path, "diff", "--cached", "--quiet", check=False)
     if has_staged.returncode == 0:
         raise RepositoryError("暂存区为空，请先暂存（Stage）要提交的文件。")
-    git(path, "commit", "-m", msg)
+    config = []
+    if identity:
+        name, email = identity
+        for role in ("author", "committer"):
+            config.extend(("-c", f"{role}.name={name}", "-c", f"{role}.email={email}"))
+    git(path, *config, "commit", "-m", msg)
     return commit_detail(path, "HEAD")
 
 
@@ -315,8 +453,10 @@ def tree(path, revision, limit: int = 1000):
     return {"revision": sha, "files": files[:limit], "truncated": len(files) > limit}
 
 
-def source(path, revision, filename):
+def _file_bytes(path, revision, filename, max_bytes, limit_message):
     if not filename or len(filename) > 500 or any(c in filename for c in ("\0", "\\")):
+        raise RepositoryError("文件路径无效。")
+    if any(part in ("", ".", "..", ".git") for part in filename.lower().split("/")):
         raise RepositoryError("文件路径无效。")
     if revision == "WORKTREE":
         resolve_revision(path, "HEAD")
@@ -324,12 +464,19 @@ def source(path, revision, filename):
         target = root / filename
         if not target.is_file() or target.is_symlink() or not target.resolve().is_relative_to(root):
             raise RepositoryError("工作区中没有可读取的普通文件。")
-        if target.stat().st_size > MAX_SOURCE_BYTES:
-            raise RepositoryError("文件超过 1 MiB，暂不显示。")
-        raw = target.read_bytes()
-        if b"\0" in raw:
-            raise RepositoryError("该文件是二进制文件，暂不显示。")
-        return {"revision": "WORKTREE", "path": filename, "content": raw.decode("utf-8-sig", errors="replace")}
+        entries = git(path, "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", f":(literal){filename}")
+        if filename.encode("utf-8") not in entries.split(b"\0"):
+            raise RepositoryError("工作区文件列表中没有该文件。")
+        try:
+            if target.stat().st_size > max_bytes:
+                raise RepositoryError(limit_message)
+            with target.open("rb") as handle:
+                raw = handle.read(max_bytes + 1)
+        except OSError as exc:
+            raise RepositoryError("工作区中没有可读取的普通文件。") from exc
+        if len(raw) > max_bytes:
+            raise RepositoryError(limit_message)
+        return "WORKTREE", raw
     sha = resolve_revision(path, revision)
     listing = git(path, "ls-tree", "-r", "-z", sha)
     oid = None
@@ -343,9 +490,23 @@ def source(path, revision, filename):
             break
     if not oid:
         raise RepositoryError("该版本中没有可读取的普通文件。")
-    if int(git(path, "cat-file", "-s", oid)) > MAX_SOURCE_BYTES:
-        raise RepositoryError("文件超过 1 MiB，暂不显示。")
-    raw = git(path, "cat-file", "blob", oid)
+    if int(git(path, "cat-file", "-s", oid)) > max_bytes:
+        raise RepositoryError(limit_message)
+    return sha, git(path, "cat-file", "blob", oid)
+
+
+def source(path, revision, filename):
+    sha, raw = _file_bytes(path, revision, filename, MAX_SOURCE_BYTES, "文件超过 1 MiB，暂不显示。")
     if b"\0" in raw:
         raise RepositoryError("该文件是二进制文件，暂不显示。")
-    return {"revision": sha, "path": filename, "content": raw.decode("utf-8", errors="replace")}
+    encoding = "utf-8-sig" if sha == "WORKTREE" else "utf-8"
+    return {"revision": sha, "path": filename, "content": raw.decode(encoding, errors="replace")}
+
+
+def pdf_content(path, revision, filename):
+    if not filename.lower().endswith(".pdf"):
+        raise RepositoryError("仅支持预览仓库中的 PDF 文件。")
+    _, raw = _file_bytes(path, revision, filename, MAX_PDF_BYTES, "PDF 超过 16 MiB，暂不预览。")
+    if not raw.startswith(b"%PDF-"):
+        raise RepositoryError("该文件没有有效的 PDF 文件头。")
+    return raw

@@ -173,7 +173,9 @@ def parse_kotlin(path, source, module, origin, test=False, flows=()):
                 if body and (name in flows or qualname in flows):
                     item["flow"] = statements(body, path)
                 symbols.append(item)
-                if kind == "class" and "@Entity" in text(child(n, "modifiers")):
+                if kind == "class" and (
+                    "@Entity" in text(child(n, "modifiers")) or re.search(r"\bdata\s+class\b", item["signature"])
+                ):
                     entities.append(parse_entity(n, path, identity))
                 next_parents = (*parents, name)
         if n.type == "ERROR" or n.is_missing:
@@ -217,6 +219,7 @@ def parse_entity(node, path, identity):
         for f in fields:
             f["primary"] |= f["name"] in keys
     return {"id": identity, "name": name_of(node), "table": table[1] if table else name_of(node),
+            "isTable": "@Entity" in annotation,
             "fields": fields, "foreignKeys": foreign, **location(node, path)}
 
 
@@ -230,6 +233,11 @@ def tree_entries(path, sha):
         if kind == "blob" and mode in {"100644", "100755"}:
             entries[name.decode("utf-8")] = (oid, int(size))
     return entries
+
+
+def worktree_names(repo):
+    raw = git.git(repo, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
+    return set(raw.decode("utf-8", errors="replace").split("\0")) - {""}
 
 
 def read_blobs(path, entries, names):
@@ -256,14 +264,13 @@ def read_blobs(path, entries, names):
 def snapshot(repo, revision, profile):
     working = revision == "WORKTREE"
     sha = git.resolve_revision(repo, "HEAD" if working else revision)
-    entries = tree_entries(repo, sha)
-    names = set(entries)
-    if working:
-        names.update(git.git(repo, "ls-files", "--others", "--exclude-standard", "-z").decode().split("\0"))
+    entries = {} if working else tree_entries(repo, sha)
+    names = worktree_names(repo) if working else entries
     roots = profile["sourceRoots"]
     configs = {r[key] for r in roots for key in ("excludesFile", "derivedFile") if key in r}
     configs.update(profile.get("buildFiles", []))
-    wanted = configs | {p for p in names if p.endswith(".kt") and any(p.startswith(r["path"].rstrip("/") + "/") for r in roots)}
+    prefixes = {r["path"]: r["path"].rstrip("/") + "/" if r["path"] not in ("", ".") else "" for r in roots}
+    wanted = configs | {p for p in names if p.endswith(".kt") and p.startswith(tuple(prefixes.values()))}
     if len(wanted) > 5000:
         raise git.RepositoryError("Demo 单次最多分析 5,000 个源码文件，请缩小 profile 范围。")
     if working:
@@ -278,12 +285,14 @@ def snapshot(repo, revision, profile):
     else:
         sources = read_blobs(repo, entries, wanted)
     files, excluded, derivations = [], [], []
-    for root in roots:
-        prefix = root["path"].rstrip("/") + "/"
+    assigned = set()
+    for root in sorted(roots, key=lambda value: -len(prefixes[value["path"]])):
+        prefix = prefixes[root["path"]]
         exclusions = [line.split("#", 1)[0].strip() for line in sources.get(root.get("excludesFile"), "").splitlines()]
         for p, value in sources.items():
-            if not p.startswith(prefix) or not p.endswith(".kt"):
+            if p in assigned or not p.startswith(prefix) or not p.endswith(".kt"):
                 continue
+            assigned.add(p)
             if any(e and fnmatch(p[len(prefix):], e) for e in exclusions):
                 excluded.append(p)
                 continue
@@ -295,7 +304,8 @@ def snapshot(repo, revision, profile):
                     derivations.append(prefix + line.split("|", 1)[0])
     builds = []
     for p in profile.get("buildFiles", []):
-        module = p.split("/")[-2]
+        directory = p.rpartition("/")[0]
+        module = directory.rsplit("/", 1)[-1] or "root"
         for match in re.finditer(r'\b(implementation|api|compileOnly)\s*\(\s*project\s*\(\s*"(:[\w:-]+)"', sources.get(p, "")):
             builds.append({"source": module, "target": match[2].lstrip(":"), "kind": match[1],
                            "path": p, "line": sources[p][:match.start()].count("\n") + 1})
@@ -332,6 +342,12 @@ def connect(snapshot_data):
         imported = {i["alias"]: i["name"] for i in files[s["path"]]["imports"]}
         stars = {i["name"][:-2] for i in files[s["path"]]["imports"] if i["name"].endswith(".*")}
         for call in s["calls"]:
+            explicit = by_fqn.get(imported.get(call["name"]), [])
+            if explicit and call["expression"] == call["name"]:
+                call["targets"] = [t["id"] for t in explicit if t["kind"] == "function"]
+                if call["targets"]:
+                    call["resolution"] = "candidate"
+                    continue
             choices = by_name.get(call["name"], [])
             call["targets"] = [t["id"] for t in choices if t["kind"] == "function" and
                                (t["path"] == s["path"] or t["package"] == s["package"] or t["package"] in stars or
@@ -343,9 +359,9 @@ def connect(snapshot_data):
     snapshot_data["importEdges"] = import_edges
 
 
-def analyze(repo, profile, base="HEAD", head="WORKTREE"):
+def analyze(repo, profile, base="HEAD", head="WORKTREE", *, base_profile=None):
     repo = Path(repo).resolve()
-    before = snapshot(repo, base, profile)
+    before = snapshot(repo, base, base_profile or profile)
     after = snapshot(repo, head, profile)
     old_sources, new_sources = before.pop("_sources"), after.pop("_sources")
     changes = []

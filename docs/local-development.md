@@ -1,6 +1,6 @@
 # 本机启动与开发
 
-当前可用：本地账号登录、双角色权限、项目接入与编辑、**全景白话架构与程序流导览**、**两版本与工作区（`WORKTREE`）变更流程对照与影响波及分析**、**自动难维护热点体检与避坑便签**、**上下文随手问答**、**AI 多模型密钥可视化配置**及**审核与测试记录持久化**。
+公司内网和团队共享实例使用 [Docker 服务端部署](server-deployment.md)。本页说明 Windows 开发环境及单机演示的运行方法。
 
 ## 首次安装（Windows PowerShell）
 
@@ -31,7 +31,18 @@ Set-Location backend
 ..\.venv\Scripts\python.exe -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8765
 ```
 
-首次生成 `developer` 与 `reviewer` 两个账号，随机密码保存在本机 `data/local/demo-credentials.txt`。文件已被 Git 忽略，供本机演示使用；重复初始化不重置已有密码。不要将密码文件放入课程报告或提交到仓库。平台只监听回环地址，当前没有公开注册和远程部署配置。
+首次启动会创建 `developer` 和 `reviewer` 两个本机演示账号，初始密码均为 `12345678`。账号信息保存在本机 `data/local/demo-credentials.txt`，再次启动会沿用已有密码。平台只监听回环地址。
+
+### 设置全站 AI 模型
+
+系统管理员负责全站模型地址、密钥、探测和连接测试。部署负责人首次设置时，在项目根目录打开 PowerShell，运行以下命令并按提示输入自己选择的密码。
+
+```powershell
+Set-Location backend
+..\.venv\Scripts\python.exe -m app.bootstrap --create-admin admin
+```
+
+用新账号登录，在「系统设置 → 管理模型」选择协议，填写服务地址和密钥，点击「读取模型列表」，选择模型后保存。开发者和审核者使用所属项目的 AI 功能。
 
 ## 接入 TinyDB
 
@@ -43,7 +54,7 @@ git clone --no-checkout https://github.com/msiemens/tinydb.git data/local/tinydb
 
 开发者登录后点击“接入项目”，填写名称和该目录的绝对路径，选择 `reviewer` 作为审核者。读取提交后，点击提交和文件即可查看固定版本源码。审核者只能看到分配给自己的项目，不能创建项目。Git 读取不要求检出文件，也不会执行仓库代码。
 
-默认允许接入 `data/local/`（若本机存在 `D:\Project`，`start-local.ps1` 会自动一并加入允许目录，可直接填入 `D:\Project\LimingjieDesktop`）。如需自定义目录或预设模型密钥，可复制 `.env.example` 为 `.env` 并修改 `IMPACT_REPOSITORY_ROOTS`，或登录后点击页面右上角 **「AI 模型设置」** 一键填入 DeepSeek / OpenAI / Gemini / Claude / 硅基流动 / 通义千问等任意密钥（未配密钥时系统自动以本地零消耗规则提炼模式运行）。
+默认允许接入 `data/local/`（若本机存在 `D:\Project`，`start-local.ps1` 也可将其加入允许目录）。如需自定义目录，可复制 `.env.example` 为 `.env` 并修改 `IMPACT_REPOSITORY_ROOTS`。未配置模型时，仍可浏览架构、创建 PR 和审核代码。
 
 ## 开发模式
 

@@ -1,10 +1,13 @@
 """Multi-provider LLM adapter with strict source-anchor verification and graceful fallback."""
 import json
+import os
 import re
 import time
+from urllib.parse import quote, urlsplit
 import httpx
 
 from .models import SystemSetting
+from .openai_budget import Budget, BudgetError, MAX_OUTPUT_TOKENS, MODEL as SOL_MODEL
 from .security import timestamp
 
 PROVIDERS = {"openai_compatible", "gemini", "anthropic"}
@@ -13,7 +16,7 @@ PRESETS = [
     {"id": "deepseek", "label": "DeepSeek", "provider": "openai_compatible",
      "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat"},
     {"id": "openai", "label": "OpenAI / 通用兼容", "provider": "openai_compatible",
-     "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini"},
+     "base_url": "https://api.openai.com/v1", "model": SOL_MODEL},
     {"id": "siliconflow", "label": "硅基流动", "provider": "openai_compatible",
      "base_url": "https://api.siliconflow.cn/v1", "model": "deepseek-ai/DeepSeek-V3"},
     {"id": "qwen", "label": "通义千问", "provider": "openai_compatible",
@@ -48,10 +51,12 @@ def get_llm_config(db, settings) -> dict:
     provider = stored.get("llm_provider") or settings.llm_provider or "openai_compatible"
     if provider not in PROVIDERS:
         provider = "openai_compatible"
+    api_key = (stored["llm_api_key"] if "llm_api_key" in stored else settings.llm_api_key or "").strip()
     return {
         "provider": provider,
         "base_url": (stored.get("llm_base_url") or settings.llm_base_url or "https://api.deepseek.com/v1").strip(),
-        "api_key": (stored["llm_api_key"] if "llm_api_key" in stored else settings.llm_api_key or "").strip(),
+        "api_key": api_key,
+        "budget": Budget.for_key(db, api_key),
         "model": (stored.get("llm_model") or settings.llm_model or "deepseek-chat").strip(),
     }
 
@@ -63,26 +68,18 @@ def public_llm_config(cfg: dict) -> dict:
         "model": cfg["model"],
         "configured": bool(cfg["api_key"]),
         "masked_key": mask_key(cfg["api_key"]),
+        "lifetime_limit_usd": cfg["budget"].limit_microusd / 1_000_000 if cfg.get("budget") else None,
         "presets": PRESETS,
     }
 
 
 def save_llm_config(db, settings, provider: str, base_url: str, model: str,
                     api_key: str | None = None, clear_key: bool = False) -> dict:
-    if provider not in PROVIDERS:
-        raise LLMError("不支持的模型接口类型。")
-    if not base_url.strip() or not base_url.strip().startswith(("http://", "https://")):
-        raise LLMError("请填写以 http:// 或 https:// 开头的接口地址。")
-    if not model.strip():
-        raise LLMError("请填写模型名称。")
     current = get_llm_config(db, settings)
-    next_key = "" if clear_key else (api_key.strip() if api_key and api_key.strip() else current["api_key"])
-    updates = {
-        "llm_provider": provider.strip(),
-        "llm_base_url": base_url.strip().rstrip("/"),
-        "llm_model": model.strip(),
-        "llm_api_key": next_key,
-    }
+    proposed = resolve_llm_config(current, provider, base_url, api_key, clear_key, model)
+    if current["api_key"] and not proposed["api_key"] and not clear_key:
+        raise LLMError("接口地址或协议已变更。请输入该服务的 API Key，或选择清除已存密钥。")
+    updates = {f"llm_{key}": value for key, value in proposed.items()}
     now = timestamp()
     for key, value in updates.items():
         row = db.get(SystemSetting, key)
@@ -95,13 +92,158 @@ def save_llm_config(db, settings, provider: str, base_url: str, model: str,
     return get_llm_config(db, settings)
 
 
+def _service_root(provider: str, base_url: str) -> str:
+    url = urlsplit(base_url.rstrip("/"))
+    origin = f"{url.scheme}://{url.netloc}"
+    path = url.path
+    if provider == "openai_compatible" and url.hostname == "api.deepseek.com":
+        if re.fullmatch(r"(?:/v1)?(?:/models|/chat/completions)?", path):
+            return origin
+    if provider == "gemini":
+        model_endpoint = re.search(r"/models(?:/|$)", path)
+        if model_endpoint:
+            path = path[:model_endpoint.start()]
+        if model_endpoint or re.search(r"/v\d+(?:beta\d*)?$", path):
+            return f"{origin}{path}"
+        return f"{origin}{path}/v1beta"
+    suffix = "/messages" if provider == "anthropic" else "/chat/completions"
+    if path.endswith(suffix):
+        return f"{origin}{path.removesuffix(suffix)}"
+    if path.endswith("/models"):
+        return f"{origin}{path.removesuffix('/models')}"
+    if re.search(r"/v\d+(?:beta\d*)?$", path):
+        return f"{origin}{path}"
+    return f"{origin}{path}/v1"
+
+
+def _base_url(value: str) -> str:
+    clean = value.strip().rstrip("/")
+    try:
+        parsed = urlsplit(clean)
+        if (parsed.scheme in {"http", "https"} and parsed.hostname
+                and parsed.username is None and not parsed.query and not parsed.fragment
+                and not re.search(r"[\s\\?#\x00-\x1f\x7f]", clean)):
+            url = httpx.URL(clean)
+            if url.host:
+                return str(url).rstrip("/")
+    except (ValueError, httpx.InvalidURL):
+        pass
+    raise LLMError("请输入有效的 HTTP 或 HTTPS 接口地址，密钥请填在 API Key 栏。")
+
+
+def resolve_llm_config(current: dict, provider: str, base_url: str, api_key: str | None = None,
+                       clear_key: bool = False, model: str | None = None) -> dict:
+    if provider not in PROVIDERS:
+        raise LLMError("不支持的模型接口类型。")
+    base = _base_url(base_url)
+    key = "" if clear_key else (api_key or "").strip()
+    if not clear_key and not key and provider == current["provider"] and current["api_key"]:
+        try:
+            saved_base = _base_url(current["base_url"])
+        except LLMError:
+            saved_base = ""
+        if saved_base and _service_root(provider, base) == _service_root(provider, saved_base):
+            key = current["api_key"]
+    cfg = {"provider": provider, "base_url": base, "api_key": key}
+    if model is not None:
+        if not model.strip():
+            raise LLMError("请填写模型名称。")
+        cfg["model"] = model.strip()
+    return cfg
+
+
 def _openai_url(base_url: str) -> str:
-    clean = base_url.rstrip("/")
-    if clean.endswith("/chat/completions"):
-        return clean
-    if re.search(r"/v\d+(?:beta\d*)?$", clean) or clean.endswith("/compatible-mode/v1"):
-        return f"{clean}/chat/completions"
-    return f"{clean}/v1/chat/completions"
+    return f"{_service_root('openai_compatible', base_url)}/chat/completions"
+
+
+def _openai_proxy(url: str) -> str | None:
+    return os.getenv("IMPACT_OPENAI_PROXY") if urlsplit(url).hostname == "api.openai.com" else None
+
+
+def list_models(cfg: dict) -> list[dict]:
+    provider = cfg["provider"]
+    root = _service_root(provider, cfg["base_url"])
+    url = f"{root}/models"
+    key = cfg["api_key"]
+    budget = cfg.get("budget")
+    if budget and (provider != "openai_compatible" or url != "https://api.openai.com/v1/models"):
+        raise LLMError("这把限额密钥仅用于 OpenAI 官方接口。")
+    headers = {"Accept": "application/json"}
+    if provider == "anthropic":
+        headers["anthropic-version"] = "2023-06-01"
+    if key:
+        auth_headers = {
+            "gemini": ("x-goog-api-key", key),
+            "anthropic": ("x-api-key", key),
+            "openai_compatible": ("Authorization", f"Bearer {key}"),
+        }
+        name, value = auth_headers[provider]
+        headers[name] = value
+    proxy = _openai_proxy(url) if provider == "openai_compatible" else None
+    params: dict[str, str | int] = {}
+    if provider == "gemini":
+        params["pageSize"] = 100
+    elif provider == "anthropic":
+        params["limit"] = 100
+
+    models: dict[str, dict] = {}
+    cursors: set[str] = set()
+    deadline = time.monotonic() + 20
+    try:
+        with httpx.Client(proxy=proxy, follow_redirects=False) as client:
+            for _ in range(20):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise LLMError("读取模型列表超时。")
+                response = client.get(url, headers=headers, params=params, timeout=min(10, remaining))
+                if response.status_code in (401, 403):
+                    raise LLMError("读取模型列表需要有效的 API Key，请核对密钥与接口地址。")
+                if not response.is_success:
+                    raise LLMError(f"无法读取模型列表（HTTP {response.status_code}），可手动填写模型名称。")
+                payload = response.json()
+                items = payload.get("models" if provider == "gemini" else "data") if isinstance(payload, dict) else None
+                if not isinstance(items, list):
+                    raise LLMError("模型列表格式与所选协议不符。")
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    if provider == "gemini":
+                        methods = item.get("supportedGenerationMethods")
+                        if not isinstance(methods, list) or "generateContent" not in methods:
+                            continue
+                        raw_name = item.get("name")
+                        model_id = raw_name.removeprefix("models/") if isinstance(raw_name, str) else None
+                        label = item.get("displayName")
+                    else:
+                        model_id = item.get("id")
+                        label = item.get("display_name") if provider == "anthropic" else item.get("name")
+                    if isinstance(model_id, str) and model_id.strip():
+                        model_id = model_id.strip()
+                        if budget and model_id != SOL_MODEL:
+                            continue
+                        models.setdefault(model_id, {
+                            "id": model_id, "label": label.strip() if isinstance(label, str) and label.strip() else model_id,
+                        })
+
+                if provider == "gemini":
+                    cursor_key, cursor = "pageToken", payload.get("nextPageToken")
+                    if not cursor:
+                        return list(models.values())
+                elif provider == "anthropic" and payload.get("has_more"):
+                    cursor_key, cursor = "after_id", payload.get("last_id")
+                else:
+                    return list(models.values())
+                if not isinstance(cursor, str) or not cursor or cursor in cursors:
+                    raise LLMError("模型服务返回了无效的分页标记。")
+                cursors.add(cursor)
+                params = {**params, cursor_key: cursor}
+    except httpx.TimeoutException as exc:
+        raise LLMError("读取模型列表超时。") from exc
+    except httpx.HTTPError as exc:
+        raise LLMError("无法连接模型接口，请检查接口地址与本机网络。") from exc
+    except ValueError as exc:
+        raise LLMError("模型列表格式与所选协议不符。") from exc
+    raise LLMError("模型列表超过可读取的页数，可手动填写模型名称。")
 
 
 def call_llm(cfg: dict, system_prompt: str, user_prompt: str,
@@ -112,12 +254,14 @@ def call_llm(cfg: dict, system_prompt: str, user_prompt: str,
     provider = cfg.get("provider", "openai_compatible")
     model = cfg.get("model", "deepseek-chat")
     base = cfg.get("base_url", "").rstrip("/")
+    budget = cfg.get("budget")
+    if budget and (provider != "openai_compatible" or model != SOL_MODEL
+                   or _openai_url(base) != "https://api.openai.com/v1/chat/completions"):
+        raise LLMError(f"这把限额密钥仅用于 OpenAI 官方接口的 {SOL_MODEL} 模型。")
     try:
         if provider == "gemini":
-            root = base if "/models" not in base else base.split("/models", 1)[0]
-            if not re.search(r"/v1(?:beta)?$", root):
-                root = f"{root}/v1beta"
-            url = f"{root}/models/{model}:generateContent"
+            root = _service_root(provider, base)
+            url = f"{root}/models/{quote(model.removeprefix('models/'), safe='')}:generateContent"
             resp = httpx.post(
                 url,
                 headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
@@ -129,7 +273,7 @@ def call_llm(cfg: dict, system_prompt: str, user_prompt: str,
                 timeout=timeout,
             )
         elif provider == "anthropic":
-            url = base if base.endswith("/messages") else (f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages")
+            url = f"{_service_root(provider, base)}/messages"
             resp = httpx.post(
                 url,
                 headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "Content-Type": "application/json"},
@@ -144,19 +288,28 @@ def call_llm(cfg: dict, system_prompt: str, user_prompt: str,
             )
         else:
             url = _openai_url(base)
+            proxy = _openai_proxy(url)
+            body = {
+                "model": model,
+                "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+            }
+            if model == SOL_MODEL:
+                body.update(service_tier="default", max_completion_tokens=MAX_OUTPUT_TOKENS)
+            else:
+                body["temperature"] = temperature
+            if budget:
+                reserved = budget.reserve(system_prompt, user_prompt)
             resp = httpx.post(
                 url,
+                proxy=proxy,
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json={
-                    "model": model,
-                    "temperature": temperature,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                },
+                json=body,
                 timeout=timeout,
             )
+            if budget:
+                budget.settle(reserved, resp)
+    except BudgetError as exc:
+        raise LLMError(str(exc)) from exc
     except httpx.TimeoutException as exc:
         raise LLMError("模型响应超时，请稍后重试或切换更快的模型。") from exc
     except httpx.HTTPError as exc:
@@ -167,8 +320,7 @@ def call_llm(cfg: dict, system_prompt: str, user_prompt: str,
     if resp.status_code == 429:
         raise LLMError("模型调用触发限流或额度不足，请稍后再试。")
     if resp.status_code >= 400:
-        detail = resp.text[:160].strip()
-        raise LLMError(f"模型服务返回错误（HTTP {resp.status_code}）：{detail or '请检查模型名称与地址'}")
+        raise LLMError(f"模型服务返回错误（HTTP {resp.status_code}），请检查模型名称与地址。")
 
     try:
         payload = resp.json()
@@ -380,7 +532,7 @@ def explain_change_with_llm(cfg: dict, change_pack: dict, valid_paths: set[str])
 
 def answer_question_with_llm(cfg: dict, question_pack: dict, valid_paths: set[str]) -> dict:
     system_prompt = (
-        "你是当前代码仓库的随身导览与维护顾问。请根据提供的仓库结构、源码片段、调用关系和历史避坑便签，"
+        "你是当前代码仓库的随身导览与维护顾问。请根据提供的仓库结构、源码片段、调用关系、近期对话上下文(conversationHistory)和历史避坑便签，"
         "先用通俗直白的语言回答用户问题（讲清程序流怎么走、职责在哪），再给出需要关注的实现位置。"
         "若现有证据不足以确定某件事，请诚实说明“根据当前静态证据尚不能完全确定”，不要编造不存在的文件。"
         "只输出纯 JSON 对象：{answer: 字符串, keyPoints: [字符串], anchors: [{path, line, end, label}]}。"

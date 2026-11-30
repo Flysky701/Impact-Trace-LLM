@@ -118,8 +118,8 @@ def _mock_http_response(status_code: int, payload: dict | str):
     return resp
 
 
-def test_llm_settings_and_multi_provider_transport(client):
-    login(client, "dev")
+def test_llm_settings_and_multi_provider_transport(client, admin):
+    login(client, admin)
     initial = client.get("/api/settings/llm").json()
     assert initial["configured"] is False
     assert initial["presets"]
@@ -151,9 +151,12 @@ def test_llm_settings_and_multi_provider_transport(client):
     }).json()
     assert kept["configured"] is True and kept["model"] == "deepseek-reasoner"
 
-    # Reviewer can read configured flag, cannot mutate or test
+    # Reviewer can read the AI status
     login(client, "review")
-    assert client.get("/api/settings/llm").json()["configured"] is True
+    assert client.get("/api/ai/status").json() == {
+        "configured": True, "model": "deepseek-reasoner", "can_configure": False,
+    }
+    assert client.get("/api/settings/llm").status_code == 403
     assert client.put("/api/settings/llm", json={
         "provider": "openai_compatible", "base_url": "https://api.deepseek.com/v1", "model": "m",
     }).status_code == 403
@@ -162,7 +165,7 @@ def test_llm_settings_and_multi_provider_transport(client):
     }).status_code == 403
 
     # Test connection across OpenAI-compatible, Gemini, Anthropic, and error paths
-    login(client, "dev")
+    login(client, admin)
     with patch("app.llm_service.httpx.post", return_value=_mock_http_response(200, {
         "choices": [{"message": {"content": "OK"}}],
     })):
@@ -205,7 +208,7 @@ def test_llm_settings_and_multi_provider_transport(client):
     assert cleared["configured"] is False
 
 
-def test_overview_generation_caching_and_anchor_sanitization(client, rich_repo):
+def test_overview_generation_caching_and_anchor_sanitization(client, rich_repo, admin):
     project = create_project(client, rich_repo)
     pid = project["id"]
 
@@ -225,10 +228,12 @@ def test_overview_generation_caching_and_anchor_sanitization(client, rich_repo):
     assert cached_ov["headline"] == ov["headline"]
 
     # Upgrade overview via LLM and verify hallucinated paths are stripped
-    client.put("/api/settings/llm", json={
+    login(client, admin)
+    assert client.put("/api/settings/llm", json={
         "provider": "openai_compatible", "base_url": "https://api.deepseek.com/v1",
         "model": "deepseek-chat", "api_key": "sk-valid-key-1234",
-    })
+    }).status_code == 200
+    login(client)
     fake_llm_overview = "```json\n" + json.dumps({
         "headline": "这是一个把外部数据校验后安全写入磁盘的数据管理小系统。",
         "narrative": "入口接收待更新编号，交由数据表模块逐条核验并写盘。",
@@ -266,7 +271,7 @@ def test_overview_generation_caching_and_anchor_sanitization(client, rich_repo):
     assert "hallucinated/nonexistent.py" not in role_paths
 
 
-def test_change_review_impact_radius_and_role_workflow(client, rich_repo):
+def test_change_review_impact_radius_and_role_workflow(client, rich_repo, admin):
     project = create_project(client, rich_repo)
     pid = project["id"]
     base, head = rich_repo[1], rich_repo[2]
@@ -314,10 +319,12 @@ def test_change_review_impact_radius_and_role_workflow(client, rich_repo):
     assert same_task["result"]["diagnostics"]["changedFileCount"] == 0
 
     # Configure LLM and upgrade explanation on existing task
-    client.put("/api/settings/llm", json={
+    login(client, admin)
+    assert client.put("/api/settings/llm", json={
         "provider": "openai_compatible", "base_url": "https://api.deepseek.com/v1",
         "model": "deepseek-chat", "api_key": "sk-test-12345678",
-    })
+    }).status_code == 200
+    login(client)
     llm_change_reply = json.dumps({
         "headline": "更新逻辑增加了前置正数编号筛选，上游同步入口随之受影响。",
         "beforeVsAfter": "修改前直接遍历全部输入编号写盘；修改后先筛掉非正数编号并在为空时提前返回。",
@@ -331,15 +338,15 @@ def test_change_review_impact_radius_and_role_workflow(client, rich_repo):
         assert explained.json()["llm_status"] == "generated"
         assert "前置正数编号筛选" in explained.json()["result"]["plainSummary"]["headline"]
 
-    # Developer cannot submit review; Reviewer cannot create analysis
+    # Both roles can contribute to projects to which they belong.
     assert client.post(f"/api/projects/{pid}/analyses/{tid}/reviews", json={
-        "verdict": "approved", "comment": "自审",
-    }).status_code == 403
+        "verdict": "approved", "comment": "核对自己的变更记录",
+    }).status_code == 201
 
     login(client, "review")
     assert client.post(f"/api/projects/{pid}/analyses", json={
-        "title": "越权发起", "base_ref": base, "head_ref": head,
-    }).status_code == 403
+        "title": "复核变更", "base_ref": base, "head_ref": head,
+    }).status_code == 201
     assert client.post(f"/api/projects/{pid}/analyses/{tid}/reviews", json={
         "verdict": "approved", "comment": "缺少测试说明", "test_status": "passed", "test_notes": "",
     }).status_code == 422
@@ -355,12 +362,12 @@ def test_change_review_impact_radius_and_role_workflow(client, rich_repo):
 
     listed = client.get(f"/api/projects/{pid}/analyses").json()
     matched = next(x for x in listed if x["id"] == tid)
-    assert matched["review_count"] == 1 and matched["latest_verdict"] == "attention"
+    assert matched["review_count"] == 2 and matched["latest_verdict"] == "attention"
     reopened = client.get(f"/api/projects/{pid}/analyses/{tid}").json()
-    assert len(reopened["reviews"]) == 1
+    assert len(reopened["reviews"]) == 2
 
 
-def test_maintenance_notes_contextual_ask_and_auto_kotlin_detection(client, rich_repo, tmp_path):
+def test_maintenance_notes_contextual_ask_and_auto_kotlin_detection(client, rich_repo, tmp_path, admin):
     project = create_project(client, rich_repo)
     pid = project["id"]
 
@@ -390,10 +397,12 @@ def test_maintenance_notes_contextual_ask_and_auto_kotlin_detection(client, rich
     assert any("写盘失败未回滚" in p for p in heuristic_ans["keyPoints"])
 
     # Ask with configured API key -> LLM answer + fallback on error
-    client.put("/api/settings/llm", json={
+    login(client, admin)
+    assert client.put("/api/settings/llm", json={
         "provider": "openai_compatible", "base_url": "https://api.deepseek.com/v1",
         "model": "deepseek-chat", "api_key": "sk-ask-key-123456",
-    })
+    }).status_code == 200
+    login(client)
     with patch("app.llm_service.call_llm", return_value=json.dumps({
         "answer": "该步骤由同模块的更新或插入流程直接调用，修改时需留意空编号过滤。",
         "keyPoints": ["上游入口会传入编号列表"],
@@ -484,3 +493,4 @@ def test_local_git_repository_workflow(client, rich_repo):
     detail = client.get(f"/api/projects/{pid}/commits/{new_sha}").json()
     assert detail["subject"] == "feat: add local git commit"
     assert any(f["path"] == "notes.md" for f in detail["files"])
+

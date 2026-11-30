@@ -50,6 +50,10 @@ WORD_MAP = [
     ("update", "更新记录"), ("remove", "移除记录"), ("delete", "删除记录"),
     ("search", "检索数据"), ("read", "读取数据"), ("write", "写回数据"),
     ("cache", "查询缓存"), ("login", "登录认证"), ("project", "项目"),
+    ("recognize", "画面识别"), ("control", "控制调度"), ("network", "网络通信"),
+    ("device", "设备控制"), ("sync", "同步数据"), ("permission", "权限校验"),
+    ("iteration", "逐项处理"), ("request", "处理请求"), ("validate", "校验"),
+    ("render", "绘制界面"), ("model", "模型"), ("user", "用户"),
 ]
 
 
@@ -174,11 +178,8 @@ def _summarize_symbol_steps(symbol: dict, max_steps: int = 5) -> list[dict]:
 
 
 def detect_repo_profile(repo: Path, revision: str = "HEAD") -> tuple[str, dict]:
-    sha = git.resolve_revision(repo, "HEAD" if revision == "WORKTREE" else revision)
-    entries = code_graph.tree_entries(repo, sha)
-    names = set(entries)
-    if revision == "WORKTREE":
-        names.update(git.git(repo, "ls-files", "--others", "--exclude-standard", "-z").decode("utf-8", errors="replace").split("\0"))
+    names = (code_graph.worktree_names(repo) if revision == "WORKTREE"
+             else code_graph.tree_entries(repo, git.resolve_revision(repo, revision)))
 
     profiles_dir = ROOT / "analysis" / "profiles"
     if profiles_dir.is_dir():
@@ -191,32 +192,26 @@ def detect_repo_profile(repo: Path, revision: str = "HEAD") -> tuple[str, dict]:
             except (OSError, ValueError, KeyError):
                 continue
 
-    kt_files = [n for n in names if n.endswith(".kt")]
+    kt_files = sorted(n for n in names if n.endswith(".kt"))
     py_files = [n for n in names if n.endswith(".py")]
     if kt_files and len(kt_files) >= len(py_files):
         roots_map = {}
-        build_files = sorted(n for n in names if n.endswith("build.gradle.kts"))
+        build_files = sorted(n for n in names if n.rsplit("/", 1)[-1] in ("build.gradle.kts", "build.gradle"))
         for p in kt_files:
-            if "/src/main/kotlin/" in p:
-                prefix = p.split("/src/main/kotlin/", 1)[0] + "/src/main/kotlin"
-                mod = prefix.split("/src/main/kotlin")[0].rsplit("/", 1)[-1]
-                roots_map[(prefix, mod, False)] = True
-            elif "/src/test/kotlin/" in p:
-                prefix = p.split("/src/test/kotlin/", 1)[0] + "/src/test/kotlin"
-                mod = prefix.split("/src/test/kotlin")[0].rsplit("/", 1)[-1]
-                roots_map[(prefix, mod, True)] = True
-            else:
-                top = p.split("/", 1)[0] if "/" in p else ""
-                roots_map[(top or ".", top or "app", "test" in p.lower())] = True
+            source = re.match(r"^(?:(.*?)/)?src/(main|test)/(?:kotlin|java)/", p)
+            if source:
+                root = source[0].rstrip("/")
+                module = source[1].replace("/", ":") if source[1] else "root"
+                roots_map[root] = (module, source[2] == "test")
+                continue
+            parts = p.split("/")
+            is_test = any(part.lower() in ("test", "tests") for part in parts[:-1])
+            root = parts[0] if len(parts) > 1 else ""
+            roots_map.setdefault(root, (root or "root", is_test))
         source_roots = [
             {"path": path, "module": mod, "test": is_test}
-            for (path, mod, is_test) in sorted(roots_map)
-            if path != "."
+            for path, (mod, is_test) in sorted(roots_map.items())
         ]
-        if not source_roots:
-            # Flat Kotlin repository fallback: synthesize a single root prefix if inside src/
-            first_dir = kt_files[0].split("/", 1)[0] if "/" in kt_files[0] else ""
-            source_roots = [{"path": first_dir, "module": first_dir or "app", "test": False}] if first_dir else []
         return "kotlin", {"name": repo.name, "description": "自动识别的 Kotlin 代码仓库", "sourceRoots": source_roots, "buildFiles": build_files}
 
     return "python", {"name": repo.name, "description": "自动识别的 Python 代码仓库"}
@@ -224,6 +219,10 @@ def detect_repo_profile(repo: Path, revision: str = "HEAD") -> tuple[str, dict]:
 
 def load_snapshot(repo: Path, revision: str = "HEAD") -> tuple[str, dict, dict]:
     lang, profile = detect_repo_profile(repo, revision)
+    return lang, profile, _snapshot_for_profile(repo, revision, lang, profile)
+
+
+def _snapshot_for_profile(repo, revision, lang, profile):
     if lang == "kotlin" and profile.get("sourceRoots"):
         snap = code_graph.snapshot(repo, revision, profile)
         sources = snap.get("_sources", {})
@@ -255,10 +254,9 @@ def load_snapshot(repo: Path, revision: str = "HEAD") -> tuple[str, dict, dict]:
             "coverage": None,
             "testsExecuted": False,
         }
-        return "kotlin", profile, snap
+        return snap
 
-    snap = python_graph.snapshot_python(repo, revision)
-    return "python", profile, snap
+    return python_graph.snapshot_python(repo, revision)
 
 
 def _plain_table_name(raw: str) -> str:
@@ -380,7 +378,10 @@ def build_plain_overview(repo_name: str, language: str, profile: dict, snap: dic
         })
 
     # Data cards
-    entities = [e for f in prod_files for e in f.get("entities", [])]
+    entities = sorted(
+        (e for f in prod_files for e in f.get("entities", [])),
+        key=lambda e: not e.get("isTable", False),
+    )
     data_cards = []
     for ent in entities[:12]:
         rels = [f"关联到「{_plain_table_name(fk['target'])}」" for fk in ent.get("foreignKeys", [])]
@@ -484,17 +485,89 @@ def _unified_hunk(old_text: str, new_text: str, path: str, max_lines: int = 80) 
     return "\n".join(diff_lines)
 
 
+def _candidate_callers(snapshots, symbols, changed_ids, *, revision=None):
+    reverse_calls = defaultdict(set)
+    for snap in snapshots:
+        for f in snap["files"]:
+            for s in f["symbols"]:
+                if s["kind"] == "function":
+                    for c in s["calls"]:
+                        for target in c.get("targets", []):
+                            if target != s["id"]:
+                                reverse_calls[target].add(s["id"])
+
+    visited = set(changed_ids)
+    queue = deque((cid, 0, [symbols[cid]["qualified"]]) for cid in sorted(changed_ids) if cid in symbols)
+    impacts = []
+    while queue and len(impacts) < 25:
+        current, depth, chain = queue.popleft()
+        if depth >= 3:
+            continue
+        for caller_id in sorted(reverse_calls.get(current, ())):
+            caller = symbols.get(caller_id)
+            if not caller or caller_id in visited:
+                continue
+            visited.add(caller_id)
+            next_chain = [*chain, caller["qualified"]]
+            queue.append((caller_id, depth + 1, next_chain))
+            if caller.get("test"):
+                continue
+            topic = _split_words(caller["qualified"])
+            anchor = {"path": caller["path"], "line": caller["line"], "end": caller["end"], "label": caller["qualified"]}
+            if revision:
+                anchor["revision"] = revision
+            impacts.append({
+                "id": caller_id,
+                "plainName": f"「{topic}」环节" if topic != "核心步骤" else caller["qualified"],
+                "symbolName": caller["qualified"],
+                "moduleId": caller["module"],
+                "distance": depth + 1,
+                "alsoChanged": False,
+                "chain": " → ".join(next_chain),
+                "reason": f"{'直接' if depth == 0 else f'经 {depth + 1} 层间接'}调用了本次被修改的逻辑，需确认入参假设与返回值处理仍然兼容。",
+                "anchor": anchor,
+            })
+            if len(impacts) == 25:
+                break
+    return impacts
+
+
+def _architecture_impact(profile, before_snap, after_snap, files, callers):
+    old_modules = {f["path"]: f["module"] for f in before_snap["files"]}
+    new_modules = {f["path"]: f["module"] for f in after_snap["files"]}
+    direct = defaultdict(set)
+    for change in files:
+        path = change["path"]
+        old_path = change.get("oldPath", path)
+        if change["status"] != "added" and old_path in old_modules:
+            direct[old_modules[old_path]].add(old_path)
+        if change["status"] != "deleted" and path in new_modules:
+            direct[new_modules[path]].add(path)
+    grouped_callers = defaultdict(list)
+    for caller in callers:
+        grouped_callers[caller["moduleId"]].append(caller)
+    return [
+        {"moduleId": module, "title": _plain_role(module, profile, [])[0],
+         "files": sorted(direct[module]), "callers": grouped_callers[module]}
+        for module in sorted(direct.keys() | grouped_callers.keys())
+    ]
+
+
 def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
-                   user_prompt: str = "", llm_cfg: dict | None = None, use_llm: bool = False) -> dict:
+                   user_prompt: str = "", llm_cfg: dict | None = None, use_llm: bool = False,
+                   *, pull_request_files: list[dict] | None = None) -> dict:
+    from .topology_builder import impact_topology
+
     lang, profile = detect_repo_profile(repo, head_ref)
-    if lang == "kotlin" and profile.get("sourceRoots"):
-        raw = code_graph.analyze(repo, profile, base_ref, head_ref)
+    old_language, old_profile = (lang, profile) if base_ref == head_ref else detect_repo_profile(repo, base_ref)
+    if lang == old_language == "kotlin":
+        raw = code_graph.analyze(repo, profile, base_ref, head_ref, base_profile=old_profile)
         before_snap, after_snap = raw["before"], raw["after"]
         old_sources, new_sources = raw["sources"]["before"], raw["sources"]["after"]
         changes = raw["changes"]
     else:
-        before_snap = python_graph.snapshot_python(repo, base_ref)
-        after_snap = python_graph.snapshot_python(repo, head_ref)
+        before_snap = _snapshot_for_profile(repo, base_ref, old_language, old_profile)
+        after_snap = _snapshot_for_profile(repo, head_ref, lang, profile)
         old_sources = before_snap.pop("_sources")
         new_sources = after_snap.pop("_sources")
         changes = []
@@ -570,53 +643,17 @@ def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
             "afterSteps": a_steps,
         })
 
-    # Reverse BFS Impact Radius (up to depth 3, cycle-safe)
-    reverse_calls = defaultdict(set)
-    sym_lookup = {**old_syms, **new_syms}
-    for snap in (after_snap, before_snap):
-        for f in snap["files"]:
-            for s in f["symbols"]:
-                if s["kind"] != "function":
-                    continue
-                for c in s["calls"]:
-                    for tid in c.get("targets", []):
-                        if tid != s["id"]:
-                            reverse_calls[tid].add(s["id"])
-
-    changed_ids = {(after_s or before_s)["id"] for before_s, after_s, _ in changed_pairs}
-    if before_s_ids := {before_s["id"] for before_s, _, _ in changed_pairs if before_s}:
-        changed_ids |= before_s_ids
-
-    visited = set(changed_ids)
-    queue = deque((cid, 0, [sym_lookup[cid]["qualified"]]) for cid in changed_ids if cid in sym_lookup)
-    impacts = []
-    while queue and len(impacts) < 25:
-        curr, depth, chain = queue.popleft()
-        if depth >= 3:
-            continue
-        for caller_id in sorted(reverse_calls.get(curr, ())):
-            caller = sym_lookup.get(caller_id)
-            if not caller:
-                continue
-            next_chain = [*chain, caller["qualified"]]
-            if caller_id not in visited:
-                visited.add(caller_id)
-                queue.append((caller_id, depth + 1, next_chain))
-                if not caller.get("test"):
-                    topic = _split_words(caller["qualified"])
-                    impacts.append({
-                        "id": caller_id,
-                        "plainName": f"「{topic}」环节" if topic != "核心步骤" else caller["qualified"],
-                        "symbolName": caller["qualified"],
-                        "moduleId": caller["module"],
-                        "distance": depth + 1,
-                        "alsoChanged": caller_id in changed_ids,
-                        "chain": " → ".join(next_chain),
-                        "reason": (
-                            f"{'直接' if depth == 0 else f'经 {depth + 1} 层间接'}调用了本次被修改的逻辑，需确认入参假设与返回值处理仍然兼容。"
-                        ),
-                        "anchor": {"path": caller["path"], "line": caller["line"], "end": caller["end"], "label": caller["qualified"]},
-                    })
+    old_changed_ids = {before_s["id"] for before_s, _, _ in changed_pairs if before_s}
+    new_changed_ids = {after_s["id"] for _, after_s, _ in changed_pairs if after_s}
+    changed_ids = old_changed_ids | new_changed_ids
+    if pull_request_files is None:
+        impacts = _candidate_callers((after_snap, before_snap), {**old_syms, **new_syms}, changed_ids)
+    else:
+        impacts = _candidate_callers((after_snap,), new_syms, new_changed_ids)
+        previous = _candidate_callers((before_snap,), old_syms, old_changed_ids, revision="base")
+        head_ids = {caller["id"] for caller in impacts}
+        impacts = sorted(impacts + [c for c in previous if c["id"] not in head_ids],
+                         key=lambda c: c["distance"])[:25]
 
     # Discover related existing test files/functions
     related_tests = []
@@ -630,13 +667,15 @@ def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
             ):
                 related_tests.append(f"{f['path']} :: {s['name']}（{'本次同步修改' if s.get('status') != 'unchanged' else '调用了变更逻辑'}）")
 
-    file_changes = []
-    for c in changes[:40]:
-        p = c["path"]
-        file_changes.append({
-            **c,
-            "diff": _unified_hunk(old_sources.get(p, ""), new_sources.get(p, ""), p),
-        })
+    file_changes = pull_request_files
+    if file_changes is None:
+        file_changes = []
+        for change in changes[:40]:
+            path = change["path"]
+            file_changes.append({
+                **change,
+                "diff": _unified_hunk(old_sources.get(path, ""), new_sources.get(path, ""), path),
+            })
 
     touched_mods = sorted({(after_s or before_s)["module"] for before_s, after_s, _ in changed_pairs if not (after_s or before_s).get("test")})
     if not changes:
@@ -668,10 +707,20 @@ def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
             ],
             "testSuggestions": related_tests[:4] or ["建议针对下方列出的变更流程与直接受牵连的上游环节做一次冒烟验证。"],
         }
+    if pull_request_files is not None:
+        plain_summary["headline"] = f"本次 Pull Request 涉及 {len(file_changes)} 个文件，识别到 {len(flow_comparisons)} 处流程变更和 {len(impacts)} 处候选调用影响。"
+        if not changes:
+            plain_summary["beforeVsAfter"] = "文件差异以 Git 提交为准。静态分析未识别到受支持源码中的流程变化。"
+            plain_summary["testSuggestions"] = ["请结合文件差异核对改动，并按实际用途验证。"]
+        for risk, comparison in zip(plain_summary["riskPoints"], flow_comparisons):
+            if comparison["status"] == "deleted":
+                risk["anchors"][0]["revision"] = "base"
 
     llm_status = "not_requested"
     valid_paths = set(old_sources) | set(new_sources)
-    if use_llm and changes:
+    if pull_request_files is not None:
+        valid_paths.update(c["path"] for c in file_changes)
+    if use_llm and file_changes:
         if not llm_cfg or not llm_cfg.get("api_key"):
             llm_status = "not_configured"
         else:
@@ -691,6 +740,8 @@ def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
                 llm_status = "failed"
 
     parse_gaps = after_snap["metrics"].get("parseErrorFiles", 0)
+    if pull_request_files is not None:
+        parse_gaps += before_snap["metrics"].get("parseErrorFiles", 0)
     task_status = "partial" if (parse_gaps > 0 or llm_status == "failed") else "completed"
     return {
         "baseSha": before_snap["commit"],
@@ -702,9 +753,14 @@ def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
         "plainSummary": plain_summary,
         "flowComparisons": flow_comparisons,
         "impactRadius": impacts,
+        "impactTopology": impact_topology(
+            before_snap, after_snap, file_changes if pull_request_files is not None else changes, impacts,
+        ),
         "fileChanges": file_changes,
+        **({"architectureImpact": _architecture_impact(profile, before_snap, after_snap, file_changes, impacts)}
+           if pull_request_files is not None else {}),
         "diagnostics": {
-            "changedFileCount": len(changes),
+            "changedFileCount": len(file_changes) if pull_request_files is not None else len(changes),
             "changedFlowCount": len(flow_comparisons),
             "impactCount": len(impacts),
             "parseErrorFiles": parse_gaps,
@@ -714,7 +770,8 @@ def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
 
 def ask_repository(repo: Path, repo_name: str, question: str, revision: str = "HEAD",
                    target_path: str = "", target_line: int = 0, target_label: str = "",
-                   notes: list[dict] | None = None, llm_cfg: dict | None = None) -> dict:
+                   notes: list[dict] | None = None, llm_cfg: dict | None = None,
+                   history: list[dict] | None = None) -> dict:
     lang, profile, snap = load_snapshot(repo, revision)
     sources = snap.get("_sources", {})
     valid_paths = {f["path"] for f in snap["files"]}
@@ -734,6 +791,14 @@ def ask_repository(repo: Path, repo_name: str, question: str, revision: str = "H
             score = sum(2 if tok in hay else 0 for tok in q_tokens)
             if score > 0:
                 scored.append((score, s))
+        if not scored and history:
+            hist_text = " ".join(m.get("content", "") for m in history[-4:] if m.get("role") == "user")
+            hist_tokens = [tok.lower() for tok in re.findall(r"[A-Za-z_]{3,}|[\u4e00-\u9fff]{2,}", hist_text)]
+            for s in all_syms:
+                hay = f"{s['qualified']} {s['path']} {_split_words(s['qualified'])}".lower()
+                score = sum(1 for tok in hist_tokens if tok in hay)
+                if score > 0:
+                    scored.append((score, s))
         scored.sort(key=lambda x: (-x[0], -x[1]["lines"]))
         matched_syms = [s for _, s in scored[:4]]
     if not matched_syms and all_syms:
@@ -776,6 +841,10 @@ def ask_repository(repo: Path, repo_name: str, question: str, revision: str = "H
             "snippets": snippets[:4],
             "upstreamCallers": caller_names[:8],
             "maintenanceNotes": note_items,
+            "conversationHistory": [
+                {"role": m.get("role", "user"), "content": str(m.get("content", ""))[:600]}
+                for m in (history or [])[-6:]
+            ],
         }
         try:
             return llm_service.answer_question_with_llm(llm_cfg, pack, valid_paths)

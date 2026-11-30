@@ -69,6 +69,58 @@ def _call_info(node: ast.Call) -> tuple[str, str] | None:
     return None
 
 
+def _name(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    return node.attr if isinstance(node, ast.Attribute) else ""
+
+
+def _literal_text(value):
+    return value.value if isinstance(value, ast.Constant) and isinstance(value.value, str) else ""
+
+
+def _model_fields(stmt):
+    table, fields, foreign = stmt.name, [], []
+    for item in stmt.body:
+        if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+            name, value = item.target.id, item.value
+            field_type = _compact(ast.unparse(item.annotation), 60)
+        elif isinstance(item, ast.Assign) and len(item.targets) == 1 and isinstance(item.targets[0], ast.Name):
+            name, value = item.targets[0].id, item.value
+            if name == "__tablename__":
+                table = _literal_text(value) or table
+                continue
+            if not isinstance(value, ast.Call):
+                continue
+            field_type = _name(value.func)
+            if not (field_type in ("Column", "mapped_column", "ForeignKey", "OneToOneField")
+                    or (isinstance(value.func, ast.Attribute) and field_type.endswith("Field"))):
+                continue
+        else:
+            continue
+        column, primary = name, name == "id"
+        if isinstance(value, ast.Call):
+            keywords = {kw.arg: kw.value for kw in value.keywords}
+            if "primary_key" in keywords and isinstance(keywords["primary_key"], ast.Constant):
+                primary = keywords["primary_key"].value is True
+            if _name(value.func) in ("Column", "mapped_column"):
+                column = (_literal_text(value.args[0]) if value.args else "") or column
+                for arg in value.args:
+                    if isinstance(arg, ast.Call) and _name(arg.func) == "ForeignKey" and arg.args:
+                        target, _, key = _literal_text(arg.args[0]).rpartition(".")
+                        if target:
+                            foreign.append({"target": target, "parentColumns": [key], "childColumns": [column]})
+            elif _name(value.func) in ("ForeignKey", "OneToOneField"):
+                related = value.args[0] if value.args else keywords.get("to")
+                target = (_literal_text(related) or _name(related)).rsplit(".", 1)[-1]
+                if target:
+                    foreign.append({"target": stmt.name if target == "self" else target,
+                                    "parentColumns": [_literal_text(keywords.get("to_field")) or "id"],
+                                    "childColumns": [column]})
+        fields.append({"name": column, "type": field_type, "primary": primary, "line": item.lineno})
+    return table, fields, foreign
+
+
 def parse_python(path: str, source: str, module: str, test: bool = False) -> dict:
     lines = source.splitlines()
     pkg = path[:-3].replace("/", ".")
@@ -96,6 +148,12 @@ def parse_python(path: str, source: str, module: str, test: bool = False) -> dic
                 })
         elif isinstance(node, ast.ImportFrom):
             base = node.module or ""
+            if node.level:
+                containing = pkg if path.endswith("/__init__.py") else pkg.rpartition(".")[0]
+                parts = containing.split(".") if containing else []
+                if node.level > len(parts):
+                    continue
+                base = ".".join([*parts[:len(parts) - node.level + 1], *([base] if base else [])])
             for alias in node.names:
                 target = f"{base}.{alias.name}".strip(".") if base else alias.name
                 imports.append({
@@ -114,19 +172,11 @@ def parse_python(path: str, source: str, module: str, test: bool = False) -> dic
                 end = stmt.end_lineno or line
                 raw = _slice_lines(lines, line, end)
                 identity = f"{path}::{qual}"
-                fields = []
-                for item in stmt.body:
-                    if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
-                        fields.append({
-                            "name": item.target.id,
-                            "type": _compact(ast.unparse(item.annotation), 60),
-                            "primary": item.target.id == "id",
-                            "line": item.lineno,
-                        })
+                table, fields, foreign = _model_fields(stmt)
                 if fields:
                     entities.append({
-                        "id": identity, "name": stmt.name, "table": stmt.name,
-                        "fields": fields, "foreignKeys": [], "path": path, "line": line, "end": end,
+                        "id": identity, "name": stmt.name, "table": table, "isTable": True,
+                        "fields": fields, "foreignKeys": foreign, "path": path, "line": line, "end": end,
                     })
                 symbols.append({
                     "id": identity, "name": stmt.name, "qualified": qual, "package": pkg,
@@ -196,6 +246,9 @@ def _module_for_python_path(path: str) -> tuple[str, bool]:
 def connect_python(snapshot_data: dict) -> None:
     symbols = [s for f in snapshot_data["files"] for s in f["symbols"]]
     files_by_pkg = {f["package"]: f for f in snapshot_data["files"] if f["package"]}
+    for package, file in list(files_by_pkg.items()):
+        if package.startswith("src."):
+            files_by_pkg.setdefault(package.removeprefix("src."), file)
     by_name = defaultdict(list)
     by_class_method = defaultdict(list)
     for s in symbols:
@@ -206,6 +259,8 @@ def connect_python(snapshot_data: dict) -> None:
                 by_class_method[(s["path"], owner, s["name"])].append(s)
 
     import_edges = []
+    imported_by_file = defaultdict(set)
+    bound_calls = defaultdict(dict)
     for f in snapshot_data["files"]:
         for imp in f["imports"]:
             candidates = [imp["name"], imp["name"].rsplit(".", 1)[0]]
@@ -216,6 +271,9 @@ def connect_python(snapshot_data: dict) -> None:
                         "source": f["path"], "target": target_file["path"],
                         "line": imp["line"], "symbol": cand,
                     })
+                    imported_by_file[f["path"]].add(target_file["path"])
+                    if cand != imp["name"]:
+                        bound_calls[f["path"]][imp["alias"]] = (target_file["path"], imp["name"].rsplit(".", 1)[-1])
                     break
 
     files_map = {f["path"]: f for f in snapshot_data["files"]}
@@ -223,10 +281,16 @@ def connect_python(snapshot_data: dict) -> None:
         if s["kind"] != "function":
             continue
         owner = s["qualified"].rsplit(".", 1)[0] if "." in s["qualified"] else ""
-        imported_files = {
-            e["target"] for e in import_edges if e["source"] == s["path"]
-        }
+        imported_files = imported_by_file[s["path"]]
         for call in s["calls"]:
+            binding = bound_calls[s["path"]].get(call["expression"])
+            if binding:
+                path, name = binding
+                targets = [t["id"] for t in by_name.get(name, []) if t["path"] == path and t["qualified"] == name
+                           and t["kind"] == "function"]
+                if targets:
+                    call.update(targets=targets, resolution="resolved")
+                    continue
             if call["expression"].startswith("self.") and owner:
                 same_cls = by_class_method.get((s["path"], owner, call["name"]), [])
                 if same_cls:
@@ -248,10 +312,8 @@ def connect_python(snapshot_data: dict) -> None:
 def snapshot_python(repo: Path, revision: str) -> dict:
     working = revision == "WORKTREE"
     sha = git.resolve_revision(repo, "HEAD" if working else revision)
-    entries = code_graph.tree_entries(repo, sha)
-    names = set(entries)
-    if working:
-        names.update(git.git(repo, "ls-files", "--others", "--exclude-standard", "-z").decode("utf-8", errors="replace").split("\0"))
+    entries = {} if working else code_graph.tree_entries(repo, sha)
+    names = code_graph.worktree_names(repo) if working else entries
     py_paths = sorted(
         p for p in names
         if p.endswith(".py") and not any(part.startswith(".") or part in ("venv", "node_modules", "dist", "build") for part in p.split("/"))

@@ -3,8 +3,15 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#132d2a" />
-    <title>ImpactTrace · 代码变更追踪</title>
+    <meta name="theme-color" content="#EDF2F7" />
+    <script>
+      let theme = 'light'
+      try {
+        if (localStorage.getItem('impacttrace-theme') === 'dark') theme = 'dark'
+      } catch {}
+      document.documentElement.dataset.theme = theme
+    </script>
+    <title>ImpactTrace · 架构拓扑与审阅工作台</title>
   </head>
   <body><div id="app"></div><script type="module" src="/src/main.ts"></script></body>
 </html>
