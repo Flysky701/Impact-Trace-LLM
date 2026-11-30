@@ -46,3 +46,10 @@ def test_explain_change_ignores_non_list_risks_and_suggestions():
     })):
         explained = llm_service.explain_change_with_llm(CFG, {}, VALID)
     assert explained["riskPoints"] == [] and explained["testSuggestions"] == []
+
+
+def test_sanitize_anchors_falls_back_for_nonfinite_numbers():
+    anchors = sanitize_anchors([
+        {"path": "app/main.py", "line": float("inf"), "end": float("inf")},
+    ], VALID)
+    assert anchors == [{"path": "app/main.py", "line": 1, "end": 1, "label": "main.py"}]
