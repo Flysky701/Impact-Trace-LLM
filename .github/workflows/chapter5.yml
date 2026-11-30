@@ -57,7 +57,8 @@ jobs:
               raise SystemExit(f"Audit request failed: {report.get('error', report)}")
           print(json.dumps(report["metadata"]["vulnerabilities"], sort_keys=True))
           for name, advisory in sorted(report.get("vulnerabilities", {}).items()):
-              print(f"{name}: {advisory['severity']}, {advisory['range']}, fix={advisory['fixAvailable']}")
+              via = [item.get('url', item.get('title')) for item in advisory['via'] if isinstance(item, dict)]
+              print(f"{name}: {advisory['severity']}, {advisory['range']}, fix={advisory['fixAvailable']}, advisory={via}")
           PY
       - uses: actions/upload-artifact@v4
         if: always()
@@ -84,3 +85,44 @@ jobs:
         run: python -m compileall -q app tests
       - name: Backend tests and coverage
         run: python -m pytest --cov=app --cov-report=term
+
+  dependabot-patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Apply the dependency manifests from Dependabot PR 6
+        run: |
+          commit=dda362b6299a7c2ccfbe6983f5e7c94f36a37bab
+          git fetch --depth=1 origin "$commit"
+          git show "$commit:frontend/package.json" > frontend/package.json
+          git show "$commit:frontend/package-lock.json" > frontend/package-lock.json
+      - name: Clean install, build, test and compare audit outcomes
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npm test
+          status=0
+          npm audit --json > ../patch-audit.json || status=$?
+          python3 - "$status" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+          result = json.loads(Path("../patch-audit.json").read_text())
+          if "error" in result or "metadata" not in result or int(sys.argv[1]) not in (0, 1):
+              raise SystemExit("Online audit did not return a valid report")
+          print(json.dumps(result["metadata"]["vulnerabilities"], sort_keys=True))
+          print("Vite advisory:", result.get("vulnerabilities", {}).get("vite", "none"))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chapter5-dependabot-patch-audit
+          path: patch-audit.json
+          if-no-files-found: ignore
