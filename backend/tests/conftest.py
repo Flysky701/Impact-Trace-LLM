@@ -28,14 +28,16 @@ def repository(tmp_path):
     run("init", "-q")
     run("config", "user.email", "test@example.invalid")
     run("config", "user.name", "Test")
-    (repo / "sample.py").write_text("def hello():\n    return 1\n", encoding="utf-8")
-    (repo / "中文.py").write_text("message = '你好'\n", encoding="utf-8")
+    # Force LF so the committed blobs match the assertions on every platform;
+    # text mode would translate "\n" to CRLF on Windows.
+    (repo / "sample.py").write_text("def hello():\n    return 1\n", encoding="utf-8", newline="\n")
+    (repo / "中文.py").write_text("message = '你好'\n", encoding="utf-8", newline="\n")
     (repo / "blob.bin").write_bytes(b"a\0b")
     (repo / "large.txt").write_bytes(b"x" * (1024 * 1024 + 1))
     run("add", ".")
     run("commit", "-qm", "First version")
     base = run("rev-parse", "HEAD")
-    (repo / "sample.py").write_text("def hello():\n    return 2\n", encoding="utf-8")
+    (repo / "sample.py").write_text("def hello():\n    return 2\n", encoding="utf-8", newline="\n")
     run("add", ".")
     run("commit", "-qm", "Second version")
     return repo, base, run("rev-parse", "HEAD")
@@ -63,6 +65,13 @@ def admin(app):
         db.add(User(username="admin", password_hash=PASSWORDS.hash("testing-password"), role="admin"))
         db.commit()
     return "admin"
+
+
+@pytest.fixture
+def kotlin_analysis():
+    """Skip Kotlin graph tests when the optional tree-sitter dependencies are absent."""
+    for module in ("tree_sitter_language_pack", "tree_sitter_kotlin"):
+        pytest.importorskip(module, reason="Kotlin 图谱测试需要先安装 backend/requirements-analysis.txt")
 
 
 def login(client, username="dev"):
