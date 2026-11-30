@@ -26,15 +26,16 @@ def cost_microusd(prompt, completion, cached=0, ordinary=0, short_writes=0):
     return input_cost + completion * (15 if long_context else 10)
 
 
-def reported_cost(payload):
-    if not isinstance(payload, dict) or payload.get("service_tier", "default") != "default":
-        return None
-    usage = payload.get("usage")
+def _usage_tokens(usage):
     if not isinstance(usage, dict):
         return None
     prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
     if type(prompt) is not int or prompt <= 0 or type(completion) is not int or completion < 0:
         return None
+    return prompt, completion
+
+
+def _cache_breakdown(usage, prompt):
     details = usage.get("prompt_tokens_details") or {}
     if not isinstance(details, dict):
         return None
@@ -49,7 +50,22 @@ def reported_cost(payload):
     short_writes = lifetimes.get("ttl_30m_tokens", 0)
     if type(short_writes) is not int or not 0 <= short_writes <= writes:
         return None
-    return cost_microusd(prompt, completion, cached, prompt - cached - writes, short_writes)
+    return cached, prompt - cached - writes, short_writes
+
+
+def reported_cost(payload):
+    if not isinstance(payload, dict) or payload.get("service_tier", "default") != "default":
+        return None
+    usage = payload.get("usage")
+    tokens = _usage_tokens(usage)
+    if tokens is None:
+        return None
+    prompt, completion = tokens
+    breakdown = _cache_breakdown(usage, prompt)
+    if breakdown is None:
+        return None
+    cached, ordinary, short_writes = breakdown
+    return cost_microusd(prompt, completion, cached, ordinary, short_writes)
 
 
 @dataclass(frozen=True)
