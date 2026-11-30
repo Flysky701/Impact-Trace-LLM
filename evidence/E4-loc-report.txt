@@ -1,0 +1,13 @@
+﻿EXT       FILES    LINES     CODE   BLANK  TEST_CODE
+py           29     7128     5918     793       1422
+vue          12     3752     3486     266          0
+ts           13     1832     1694     134       1351
+js            7     1779     1776       0          0
+css           5      524      486      38          0
+html          4       83       83       0          0
+ps1           1       26       26       0          0
+json          4     3097     3097       0          0
+toml          1       11        9       2          0
+yaml          1       37       36       1          0
+TOTAL        77    18269    16611               2773
+{"stats": {"yaml": {"files": 1, "lines": 37, "code": 36, "blank": 1, "test_files": 0, "test_code": 0}, "toml": {"files": 1, "lines": 11, "code": 9, "blank": 2, "test_files": 0, "test_code": 0}, "html": {"files": 4, "lines": 83, "code": 83, "blank": 0, "test_files": 0, "test_code": 0}, "json": {"files": 4, "lines": 3097, "code": 3097, "blank": 0, "test_files": 0, "test_code": 0}, "ts": {"files": 13, "lines": 1832, "code": 1694, "blank": 134, "test_files": 8, "test_code": 1351}, "py": {"files": 29, "lines": 7128, "code": 5918, "blank": 793, "test_files": 13, "test_code": 1422}, "ps1": {"files": 1, "lines": 26, "code": 26, "blank": 0, "test_files": 0, "test_code": 0}, "js": {"files": 7, "lines": 1779, "code": 1776, "blank": 0, "test_files": 0, "test_code": 0}, "css": {"files": 5, "lines": 524, "code": 486, "blank": 38, "test_files": 0, "test_code": 0}, "vue": {"files": 12, "lines": 3752, "code": 3486, "blank": 266, "test_files": 0, "test_code": 0}}, "grand": {"files": 77, "lines": 18269, "code": 16611, "test_code": 2773}}

@@ -1,0 +1,55 @@
+app\bootstrap.py
+    [1m[35mF [0m52:0 create_user - [33mC (12)[0m
+app\code_graph.py
+    [1m[35mF [0m362:0 analyze - [31mE (39)[0m
+    [1m[35mF [0m264:0 snapshot - [31mE (36)[0m
+    [1m[35mF [0m327:0 connect - [33mD (30)[0m
+    [1m[35mF [0m60:0 statements - [33mD (28)[0m
+    [1m[35mF [0m192:0 parse_entity - [33mC (11)[0m
+app\config.py
+    [1m[35mF [0m12:0 public_origin - [33mC (14)[0m
+    [1m[37mM [0m56:4 Settings.from_env - [33mC (14)[0m
+    [1m[36mC [0m32:0 Settings - [33mC (12)[0m
+app\git_service.py
+    [1m[35mF [0m456:0 _file_bytes - [33mD (22)[0m
+    [1m[35mF [0m277:0 pull_request_files - [33mC (17)[0m
+    [1m[35mF [0m95:0 refs - [33mC (12)[0m
+    [1m[35mF [0m185:0 commit_detail - [33mC (12)[0m
+    [1m[35mF [0m322:0 worktree_status - [33mC (12)[0m
+    [1m[35mF [0m430:0 tree - [33mC (11)[0m
+app\llm_service.py
+    [1m[35mF [0m389:0 generate_overview_with_llm - [31mF (65)[0m
+    [1m[35mF [0m163:0 list_models - [31mE (39)[0m
+    [1m[35mF [0m249:0 call_llm - [33mD (23)[0m
+    [1m[35mF [0m134:0 resolve_llm_config - [33mC (13)[0m
+    [1m[35mF [0m95:0 _service_root - [33mC (12)[0m
+    [1m[35mF [0m504:0 explain_change_with_llm - [33mC (12)[0m
+    [1m[35mF [0m44:0 get_llm_config - [33mC (11)[0m
+app\openai_budget.py
+    [1m[35mF [0m29:0 reported_cost - [33mC (18)[0m
+app\python_graph.py
+    [1m[35mF [0m246:0 connect_python - [31mF (42)[0m
+    [1m[35mF [0m82:0 _model_fields - [31mE (31)[0m
+    [1m[35mF [0m312:0 snapshot_python - [33mD (26)[0m
+    [1m[35mF [0m124:0 parse_python - [33mC (18)[0m
+    [1m[35mF [0m20:0 _py_statements - [33mC (16)[0m
+    [1m[35mF [0m226:0 _module_for_python_path - [33mC (15)[0m
+app\repo_analyzer.py
+    [1m[35mF [0m556:0 analyze_change - [31mF (104)[0m
+    [1m[35mF [0m269:0 build_plain_overview - [31mF (75)[0m
+    [1m[35mF [0m771:0 ask_repository - [31mF (55)[0m
+    [1m[35mF [0m180:0 detect_repo_profile - [33mD (26)[0m
+    [1m[35mF [0m225:0 _snapshot_for_profile - [33mD (25)[0m
+    [1m[35mF [0m88:0 _plain_step_from_node - [33mD (23)[0m
+    [1m[35mF [0m488:0 _candidate_callers - [33mD (21)[0m
+    [1m[35mF [0m139:0 _summarize_symbol_steps - [33mC (11)[0m
+app\topology_builder.py
+    [1m[35mF [0m405:0 overlay_note_counts - [33mD (25)[0m
+    [1m[35mF [0m106:0 _subdomains - [33mC (19)[0m
+    [1m[35mF [0m300:0 _macro_flows - [33mC (18)[0m
+    [1m[35mF [0m451:0 impact_topology - [33mC (17)[0m
+    [1m[35mF [0m359:0 build_topology - [33mC (15)[0m
+    [1m[35mF [0m204:0 _component_title - [33mC (14)[0m
+    [1m[35mF [0m254:0 _topology_edges - [33mC (14)[0m
+    [1m[35mF [0m229:0 _file_dependencies - [33mC (13)[0m
+    [1m[35mF [0m331:0 _data_graph - [33mC (13)[0m

@@ -1,0 +1,12 @@
+graph TD
+    A["main.create_analysis / explain_analysis<br/>（FastAPI 路由层）"] --> B["repo_analyzer.analyze_change"]
+    B --> C["repo_analyzer.load_snapshot"]
+    C --> D["git_service.resolve_revision / source"]
+    C --> E["repo_analyzer.profile_for_language"]
+    B --> F["repo_analyzer.changed_files + diff"]
+    B --> G["repo_analyzer.build_plain_overview"]
+    G --> H["python_graph.parse_module / build_graph"]
+    G --> I["code_graph.parse / analyze（Kotlin 可选）"]
+    B --> J["llm_service.generate_overview_with_llm"]
+    J --> K["llm_service.call_llm"]
+    K --> L["openai_budget.Budget.reserve / settle"]
