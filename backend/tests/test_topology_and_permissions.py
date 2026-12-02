@@ -299,7 +299,7 @@ def test_python_topology_cache_and_live_anchored_notes(client, app, repository, 
     }
 
 
-def test_kotlin_topology_build_links_and_business_packages(repository):
+def test_kotlin_topology_build_links_and_business_packages(repository, kotlin_analysis):
     repo = repository[0]
     base = "desktop/src/main/kotlin/com/company/example/"
     control, recognize = base + "control/DesktopAppGraph.kt", base + "recognition/Recognition.kt"

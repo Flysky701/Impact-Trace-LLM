@@ -426,7 +426,9 @@ def test_maintenance_notes_contextual_ask_and_auto_kotlin_detection(client, rich
     assert client.delete(f"/api/projects/{pid}/notes/{nid}").status_code == 204
     assert client.get(f"/api/projects/{pid}/notes").json() == []
 
-    # Auto-detect zero-config Gradle Kotlin repo
+    # Auto-detect zero-config Gradle Kotlin repo (needs the optional tree-sitter parsers).
+    pytest.importorskip("tree_sitter_language_pack", reason="Kotlin 图谱测试需要先安装 backend/requirements-analysis.txt")
+    pytest.importorskip("tree_sitter_kotlin", reason="Kotlin 图谱测试需要先安装 backend/requirements-analysis.txt")
     kt_repo = tmp_path / "auto_kt"
     (kt_repo / "core" / "src" / "main" / "kotlin").mkdir(parents=True)
     (kt_repo / "core" / "build.gradle.kts").write_text("// gradle\n", encoding="utf-8")
