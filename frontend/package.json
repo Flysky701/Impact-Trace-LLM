@@ -15,7 +15,7 @@
     "vue": "^3.5.0"
   },
   "devDependencies": {
-    "@playwright/test": "^1.55.0",
+    "@playwright/test": "^1.65.1",
     "@types/markdown-it": "^14.2.0",
     "@vitejs/plugin-vue": "^6.0.0",
     "@vitest/coverage-v8": "^4.1.11",
