@@ -21,7 +21,7 @@
     "@vitest/coverage-v8": "^4.1.11",
     "@vue/test-utils": "^2.4.6",
     "jsdom": "^26.1.0",
-    "typescript": "~5.9.0",
+    "typescript": "~7.0.2",
     "vite": "^7.1.0",
     "vitest": "^4.1.11",
     "vue-tsc": "^3.0.0"
