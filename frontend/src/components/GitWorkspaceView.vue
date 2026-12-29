@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api, type Commit, type CommitDetail, type GitStatus } from '../api'
+import UiIcon from './UiIcon.vue'
 
 const props = defineProps<{
   projectId: number
@@ -15,6 +16,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   statusChanged: [status: GitStatus]
+  refresh: []
   committed: []
   branchChanged: []
   paginate: [delta: number]
@@ -177,19 +179,24 @@ const statusLabel: Record<GitStatus['staged'][number]['status'], string> = {
     <aside class="card git-left">
       <div class="seg-tabs">
         <button type="button" :class="{ active: paneMode === 'changes' }" @click="switchPane('changes')">
-          工作区变更 <span class="seg-count">{{ changeCount }}</span>
+          <UiIcon name="diff" />工作区变更 <span class="seg-count">{{ changeCount }}</span>
         </button>
         <button type="button" :class="{ active: paneMode === 'commits' }" @click="switchPane('commits')">
-          提交记录 <span class="seg-count">{{ totalCommits }}</span>
+          <UiIcon name="git-commit" />提交记录 <span class="seg-count">{{ totalCommits }}</span>
         </button>
       </div>
 
       <template v-if="paneMode === 'changes'">
-        <div v-if="gitStatus" class="branch-tools stack-sm">
+        <div class="branch-tools stack-sm">
           <div class="row-between">
-            <span>当前分支 <strong>{{ gitStatus.branch }}</strong></span>
-            <button v-if="canWrite" type="button" class="link-xs" :disabled="busy" @click="creatingBranch = !creatingBranch">
-              {{ creatingBranch ? '取消' : '新建功能分支' }}
+            <div class="row-gap">
+              <span class="icon-label"><UiIcon name="git-branch" />当前分支 <strong>{{ gitStatus?.branch || '未知' }}</strong></span>
+              <button type="button" class="link-xs" aria-label="刷新工作区" title="刷新工作区" :disabled="busy" @click="emit('refresh')">
+                <UiIcon name="refresh" :size="14" />
+              </button>
+            </div>
+            <button v-if="canWrite && gitStatus" type="button" class="link-xs" :disabled="busy" @click="creatingBranch = !creatingBranch">
+              <UiIcon :name="creatingBranch ? 'close' : 'plus'" :size="13" />{{ creatingBranch ? '取消' : '新建功能分支' }}
             </button>
           </div>
           <form v-if="canWrite && creatingBranch" @submit.prevent="createBranch">
@@ -197,7 +204,7 @@ const statusLabel: Record<GitStatus['staged'][number]['status'], string> = {
             <small>从当前提交创建分支，已暂存和未暂存的改动都会保留。</small>
             <button class="btn btn-sm" :disabled="busy || !branchName">创建并切换</button>
           </form>
-          <button v-if="(canPreview ?? canWrite) && changeCount" type="button" class="btn btn-primary" @click="emit('previewWorktree')">预览工作区拓扑影响 →</button>
+          <button v-if="(canPreview ?? canWrite) && changeCount" type="button" class="btn btn-primary" @click="emit('previewWorktree')">预览工作区拓扑影响<UiIcon name="arrow-right" /></button>
         </div>
         <form v-if="canWrite" class="git-commit-box" @submit.prevent="submitCommit">
           <textarea
@@ -208,7 +215,7 @@ const statusLabel: Record<GitStatus['staged'][number]['status'], string> = {
             placeholder="输入提交说明…"
           ></textarea>
           <div class="row-between">
-            <small class="muted">先暂存文件，提交后可发起合并请求。</small>
+            <small class="muted">先暂存文件，提交后可<UiIcon name="git-pull-request" />发起合并请求。</small>
             <button
               type="submit"
               class="btn btn-primary btn-sm"
@@ -236,9 +243,10 @@ const statusLabel: Record<GitStatus['staged'][number]['status'], string> = {
             <div v-for="item in gitStatus?.staged || []" :key="'s-' + item.path" class="git-file-row" :class="{ active: selectedFile?.path === item.path && selectedFile?.staged }">
               <button type="button" class="git-file-btn" @click="loadWorktreeDiff(item.path, true)">
                 <span class="st-badge">{{ statusLabel[item.status] }}</span>
+                <UiIcon name="file-code" class="icon-file" :size="14" />
                 <span class="git-fname" :title="item.path">{{ item.path }}</span>
               </button>
-              <button v-if="canWrite" type="button" class="icon-action" title="取消暂存" :disabled="busy" @click="unstage([item.path])">−</button>
+              <button v-if="canWrite" type="button" class="icon-action" title="取消暂存" aria-label="取消暂存" :disabled="busy" @click="unstage([item.path])"><UiIcon name="minus" /></button>
             </div>
           </div>
 
@@ -258,9 +266,10 @@ const statusLabel: Record<GitStatus['staged'][number]['status'], string> = {
             <div v-for="item in unstagedAll" :key="'u-' + item.path" class="git-file-row" :class="{ active: selectedFile?.path === item.path && !selectedFile?.staged }">
               <button type="button" class="git-file-btn" @click="loadWorktreeDiff(item.path, false)">
                 <span class="st-badge">{{ statusLabel[item.status] }}</span>
+                <UiIcon name="file-code" class="icon-file" :size="14" />
                 <span class="git-fname" :title="item.path">{{ item.path }}</span>
               </button>
-              <button v-if="canWrite" type="button" class="icon-action" title="暂存文件" :disabled="busy" @click="stage([item.path])">＋</button>
+              <button v-if="canWrite" type="button" class="icon-action" title="暂存文件" aria-label="暂存文件" :disabled="busy" @click="stage([item.path])"><UiIcon name="plus" /></button>
             </div>
 
             <div v-if="!changeCount" class="empty-box">工作区干净，无未提交改动</div>
@@ -287,9 +296,9 @@ const statusLabel: Record<GitStatus['staged'][number]['status'], string> = {
           </button>
         </div>
         <div class="git-pager">
-          <button type="button" class="btn btn-sm" :disabled="offset === 0" @click="emit('paginate', -20)">上一页</button>
+          <button type="button" class="btn btn-sm" :disabled="offset === 0" @click="emit('paginate', -20)"><UiIcon name="arrow-left" :size="14" />上一页</button>
           <span>{{ offset + 1 }}–{{ offset + commits.length }} / {{ totalCommits }}</span>
-          <button type="button" class="btn btn-sm" :disabled="offset + commits.length >= totalCommits" @click="emit('paginate', 20)">下一页</button>
+          <button type="button" class="btn btn-sm" :disabled="offset + commits.length >= totalCommits" @click="emit('paginate', 20)">下一页<UiIcon name="arrow-right" :size="14" /></button>
         </div>
       </template>
     </aside>
@@ -299,12 +308,12 @@ const statusLabel: Record<GitStatus['staged'][number]['status'], string> = {
         <div class="code-box-head">
           <div class="row-gap">
             <span class="badge">
-              {{ selectedFile.staged ? '暂存区差异' : '工作区差异' }}
+              <UiIcon name="diff" :size="14" />{{ selectedFile.staged ? '暂存区差异' : '工作区差异' }}
             </span>
             <code class="mono-path">{{ selectedFile.path }}</code>
           </div>
           <button v-if="!deleted" type="button" class="btn btn-sm" @click="emit('openSource', selectedFile.path, 'WORKTREE')">
-            打开工作区文件
+            <UiIcon name="file-code" />打开工作区文件
           </button>
         </div>
         <div v-if="!fileDiffText" class="empty-box">无行级文本差异</div>
@@ -323,7 +332,7 @@ const statusLabel: Record<GitStatus['staged'][number]['status'], string> = {
               class="btn btn-primary btn-sm"
               @click="emit('reviewRefs', selectedCommit.parents[0], selectedCommit.sha, selectedCommit.subject)"
             >
-              发起合并请求
+              <UiIcon name="git-pull-request" />发起合并请求
             </button>
           </div>
           <p v-if="selectedCommit.body" class="commit-body">{{ selectedCommit.body }}</p>
@@ -342,13 +351,14 @@ const statusLabel: Record<GitStatus['staged'][number]['status'], string> = {
           <details v-for="f in selectedCommit.files" :key="f.path" class="commit-file-block" open>
             <summary>
               <div class="row-gap">
+                <UiIcon name="chevron-right" class="file-chevron" />
                 <span class="st-badge">{{ statusLabel[f.status] }}</span>
                 <code>{{ f.path }}</code>
               </div>
               <div class="row-gap">
                 <em class="plus">+{{ f.additions }}</em>
                 <em class="minus">-{{ f.deletions }}</em>
-                <button type="button" class="btn btn-sm" @click.stop="emit('openSource', f.path, f.status === 'deleted' ? selectedCommit.parents[0] : selectedCommit.sha)">源码</button>
+                <button type="button" class="btn btn-sm" @click.stop="emit('openSource', f.path, f.status === 'deleted' ? selectedCommit.parents[0] : selectedCommit.sha)"><UiIcon name="file-code" />源码</button>
               </div>
             </summary>
             <div v-if="f.diff" class="diff-scroll compact">
@@ -367,6 +377,7 @@ const statusLabel: Record<GitStatus['staged'][number]['status'], string> = {
 
 <style scoped>
 .branch-tools { padding: 12px 14px; border-bottom: 1px solid var(--border-soft); }
+.commit-file-block[open] .file-chevron { transform: rotate(90deg); }
 .branch-tools strong { font-family: var(--mono); overflow-wrap: anywhere; }
 .branch-tools form { display: grid; justify-items: start; gap: 8px; margin-top: 12px; }
 .branch-tools label { width: 100%; }

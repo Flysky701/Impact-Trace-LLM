@@ -26,6 +26,7 @@ const previewDocument = computed(() => {
     }
   }
   return `<!doctype html><html><head><meta charset="utf-8">
+    <meta name="color-scheme" content="light dark">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'">
     </head><body>${template.innerHTML}</body></html>`
 })
@@ -41,5 +42,5 @@ const previewDocument = computed(() => {
 <style scoped>
 .file-preview { padding: 12px; }
 .file-preview p { color: var(--muted); margin-bottom: 8px; }
-.file-preview iframe { display: block; width: 100%; height: min(68vh, 750px); background: white; border: 1px solid var(--border); }
+.file-preview iframe { display: block; width: 100%; height: min(68vh, 750px); background: var(--surface); border: 1px solid var(--border); }
 </style>

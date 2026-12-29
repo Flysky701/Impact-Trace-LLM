@@ -17,22 +17,23 @@ it('lays out the graph, drops orphan edges, merges duplicates, and supports pan,
         { id: 'b', title: '任务', subtitle: '处理队列', status: 'affected', fields: ['id', 'key', 'name', 'status', 'hidden'].map(name => ({ name, type: 'text', primary: name === 'id' })) },
       ],
       edges: [
-        { from: 'a', to: 'b', weight: 2, label: '调用 ×2' },
-        { from: 'a', to: 'b', weight: 1, label: '引用 ×1' },
+        { from: 'a', to: 'b', weight: 2, label: '调用 2 次' },
+        { from: 'a', to: 'b', weight: 1, label: '引用 1 次' },
         { from: 'a', to: 'missing' }, { from: 'missing', to: 'b' },
       ],
     },
   })
   const button = (text: string) => wrapper.findAll('button').find(button => button.text() === text)!
   const camera = () => wrapper.get('.topology-content').attributes('transform')
-  const svg = wrapper.get('svg')
+  const svg = wrapper.get('.topology-svg')
   const node = wrapper.get('[data-id=a]')
   const edgePath = () => wrapper.get('.topology-edge path').attributes('d')
   const horizontal = edgePath()
   expect(horizontal).toContain(' C ')
   expect(wrapper.findAll('.topology-edge')).toHaveLength(1)
-  expect(wrapper.get('.topology-edge text').text()).toContain('引用 ×1')
-  expect(node.text()).toContain('⚠ 2 处批注')
+  expect(wrapper.get('.topology-edge text').text()).toContain('引用 1 次')
+  expect(node.get('.badge-red [data-icon=alert]').attributes('aria-hidden')).toBe('true')
+  expect(node.text()).toContain('2 处批注')
   expect(node.text()).toContain('直接改动')
   expect(wrapper.get('[data-id=b]').text()).toContain('波及影响')
   expect(wrapper.findAll('.topology-fields li')).toHaveLength(4)
@@ -43,7 +44,7 @@ it('lays out the graph, drops orphan edges, merges duplicates, and supports pan,
   expect(button('入口').attributes('aria-pressed')).toBe('true')
   expect(node.get('.topology-badge').text()).toBe('1 个子域')
   expect(node.get('.topology-drill span').text()).toBe('查看内部结构')
-  expect(node.get('.drill-chevron').text()).toBe('›')
+  expect(node.get('.drill-chevron').attributes('data-icon')).toBe('chevron-right')
   await node.get('.topology-drill').trigger('click')
   expect(wrapper.emitted('drillDown')).toEqual([['a']])
   expect(wrapper.emitted('select')).toHaveLength(1)
@@ -56,11 +57,11 @@ it('lays out the graph, drops orphan edges, merges duplicates, and supports pan,
   await button('横向 LR').trigger('click')
   expect(edgePath()).toBe(horizontal)
   const fit = camera()
-  await button('放大 +').trigger('click')
+  await button('放大').trigger('click')
   expect(camera()).not.toBe(fit)
   await wrapper.get('.topology-scale').trigger('click')
   expect(wrapper.get('.topology-scale').text()).toBe('100%')
-  await button('缩小 -').trigger('click')
+  await button('缩小').trigger('click')
   await button('适应画布').trigger('click')
   expect(camera()).toBe(fit)
   svg.element.dispatchEvent(new WheelEvent('wheel', { deltaY: -100, clientX: 80, clientY: 60 }))
@@ -77,7 +78,7 @@ it('lays out the graph, drops orphan edges, merges duplicates, and supports pan,
   expect(svg.classes()).not.toContain('dragging')
   await wrapper.setProps({ nodes: [], emptyText: '此处没有组件' })
   expect(wrapper.text()).toContain('此处没有组件')
-  expect(button('放大 +').attributes('disabled')).toBeDefined()
+  expect(button('放大').attributes('disabled')).toBeDefined()
   wrapper.unmount()
 })
 
@@ -90,14 +91,14 @@ it('integrates level navigation and preserves the crumb payload', async () => {
   const wrapper = mount(TopologyCanvas, { props: { nodes: [], edges: [], canGoUp: true, breadcrumbs: crumbs } })
   const button = (name: string) => wrapper.findAll('button').find(item => item.text() === name)!
   expect(wrapper.get('.topology-level').text()).toBe('文件明细')
-  await button('← 返回上级').trigger('click')
+  await button('返回上级').trigger('click')
   await button('界面').trigger('click')
   await button('全仓全景').trigger('click')
   expect(wrapper.emitted('goUp')).toEqual([[]])
   expect(wrapper.emitted('navigateCrumb')).toEqual([[crumbs[1]], [crumbs[0]]])
   expect(button('详情').attributes('aria-current')).toBe('location')
   await wrapper.setProps({ canGoUp: false, breadcrumbs: crumbs.slice(0, 1) })
-  expect(button('← 返回上级')).toBeUndefined()
+  expect(button('返回上级')).toBeUndefined()
   expect(wrapper.get('.topology-stage').classes()).toContain('stage-back')
   expect(wrapper.get('.topology-stage .topology-content').attributes('transform')).toContain('translate(')
   await wrapper.setProps({ breadcrumbs: [] })
@@ -144,7 +145,7 @@ it('挂载和下一帧按 SVG 实际大小居中单节点，容器变窄时重�
   })
   const checkCenter = async (width: number, height: number) => {
     await wrapper.vm.$nextTick()
-    expect(wrapper.get('svg').attributes('viewBox')).toBe(`0 0 ${width} ${height}`)
+    expect(wrapper.get('.topology-svg').attributes('viewBox')).toBe(`0 0 ${width} ${height}`)
     const node = wrapper.get('.topology-node')
     const [x, y, scale] = wrapper.get('.topology-content').attributes('transform')!.match(/-?[\d.]+/g)!.map(Number)
     const [left, top, w, h] = ['x', 'y', 'width', 'height'].map(name => Number(node.attributes(name)))
@@ -343,6 +344,35 @@ it('adds, updates and removes members, then creates and updates global users', a
   wrapper.unmount()
 })
 
+it('新增用户和重置密码均拒绝 5 位密码，允许提交 6 位密码', async () => {
+  mockApi.mockImplementation((async (_path, method = 'GET') =>
+    method === 'GET' ? { users: [{ ...reader, memberships: [] }] } : reader) as typeof api)
+  const wrapper = mount(AdminAccessModal, { props: { isAdmin: true, projects: [] } })
+  await flushPromises()
+  await wrapper.get('[name=newUsername]').setValue('fresh')
+  const password = wrapper.get<HTMLInputElement>('[name=newPassword]')
+  expect(password.element.minLength).toBe(6)
+  await password.setValue('12345')
+  await wrapper.get('form[aria-label=新建用户]').trigger('submit')
+  expect(mockApi).not.toHaveBeenCalledWith('/admin/users', 'POST', expect.anything())
+  await password.setValue('123456')
+  await wrapper.get('form[aria-label=新建用户]').trigger('submit')
+  await flushPromises()
+  expect(mockApi).toHaveBeenCalledWith('/admin/users', 'POST', { username: 'fresh', role: 'user', password: '123456' })
+
+  await wrapper.get(`[aria-label="编辑 ${reader.username}"]`).trigger('click')
+  const reset = wrapper.get<HTMLInputElement>('[name=resetPassword]')
+  expect(reset.element.minLength).toBe(6)
+  await reset.setValue('12345')
+  await wrapper.get('form[aria-label=编辑用户]').trigger('submit')
+  expect(mockApi).not.toHaveBeenCalledWith(`/admin/users/${reader.id}`, 'PATCH', expect.anything())
+  await reset.setValue('123456')
+  await wrapper.get('form[aria-label=编辑用户]').trigger('submit')
+  await flushPromises()
+  expect(mockApi).toHaveBeenCalledWith(`/admin/users/${reader.id}`, 'PATCH', { password: '123456' })
+  wrapper.unmount()
+})
+
 it('restricts maintainers to managed projects and reports a failed member lookup', async () => {
   mockApi.mockRejectedValue(new ApiError(403, '无法读取成员'))
   const wrapper = mount(AdminAccessModal, {
@@ -371,7 +401,7 @@ it('keeps parallel edge kinds distinct and opens only the first source anchor by
       ],
     },
   })
-  expect(wrapper.findAll('.topology-edge text').map(edge => edge.text())).toEqual(['导入 ×1', '调用 ×2', '构建 ×3', '外键', '依赖 ×5'])
+  expect(wrapper.findAll('.topology-edge text').map(edge => edge.text())).toEqual(['导入 1 次', '调用 2 次', '构建 3 次', '外键', '依赖 5 次'])
   expect(wrapper.findAll('.topology-edge[role=button]')).toHaveLength(1)
   await wrapper.get('.topology-edge').trigger('click')
   const edge = wrapper.get('.topology-edge[role=button]')

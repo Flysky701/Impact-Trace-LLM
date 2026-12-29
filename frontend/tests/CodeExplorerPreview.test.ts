@@ -81,6 +81,74 @@ function deferred() {
   return { promise, resolve }
 }
 
+it('通过分支、目录和文件图标浏览折叠路径，搜索后仍可定位源码行', async () => {
+  const files = ['src/lib/a.ts', 'src/lib/b.ts', 'docs/help.md'].map(path => ({ path, oid: path }))
+  const path = files[0].path
+  const request = vi.mocked(api)
+  request.mockResolvedValueOnce({ revision, files })
+    .mockResolvedValueOnce({ revision, path, content: 'one\ntwo' })
+    .mockResolvedValueOnce({ revision, files })
+  const explorer = mount(CodeExplorerView, {
+    props: {
+      projectId: 2, repoName: 'Demo', latestCommit: null, totalCommits: 1, canManageNotes: true,
+      refs: { current_branch: 'main', head_sha: revision, branches: [], tags: [{ name: 'v1', short_sha: '9999999', date: '' }] },
+    },
+  })
+  await flushPromises()
+  expect(explorer.get('.ref-select-wrap svg').attributes('data-icon')).toBe('git-branch')
+  const row = explorer.findAll('.tree-row').find(item => item.text() === 'src/lib')!
+  await row.get('[data-icon=folder]').trigger('click')
+  expect(explorer.findAll('.repo-crumbs .crumb-btn').map(item => item.text())).toEqual(['src', 'lib'])
+  await explorer.get('[data-icon=arrow-up-left]').trigger('click')
+  expect(explorer.get('.crumb-btn').text()).toBe('src')
+  await explorer.get('.crumb-root').trigger('click')
+  await explorer.get('[name=fileSearch]').setValue('A.TS')
+  expect(explorer.get('.tree-row').text()).toBe(path)
+  await explorer.get('.tree-row [data-icon=file-code]').trigger('click')
+  await flushPromises()
+  await explorer.get('[aria-label="标注第 2 行"] [data-icon=plus]').trigger('click')
+  expect(explorer.emitted('inspect')?.[0][0]).toMatchObject({ filePath: path, lineNumber: 2, revision })
+  await explorer.get('.code-box-head [data-icon=arrow-left]').trigger('click')
+  expect(explorer.get<HTMLInputElement>('[name=fileSearch]').element.value).toBe('')
+  await explorer.get('[name=codeRefSelect]').setValue('v1')
+  await flushPromises()
+  expect(request).toHaveBeenLastCalledWith('/projects/2/files?revision=v1&limit=3500')
+  await explorer.get('[data-icon=git-commit]').trigger('click')
+  expect(explorer.emitted('openCommits')).toEqual([[]])
+  explorer.unmount()
+})
+
+it('从仓库说明进入子目录及 Markdown 标题，并通过相对路径返回带高亮的源码', async () => {
+  const files = ['README.md', 'docs/README.md', 'docs/start.md', 'main.ts'].map(path => ({ path, oid: path }))
+  vi.mocked(api).mockResolvedValueOnce({ revision, files })
+    .mockResolvedValueOnce({ revision, path: 'README.md', content: '[文档](./docs/)' })
+    .mockResolvedValueOnce({ revision, path: 'docs/README.md', content: '[入门](start.md#usage)' })
+    .mockResolvedValueOnce({
+      revision, path: 'docs/start.md',
+      content: '# Usage\n[目录](#usage) [源码](../main.ts#L2-L3) [外部](https://example.test/) ![示意图](diagram.png)',
+    })
+    .mockResolvedValueOnce({ revision, path: 'main.ts', content: 'first\nsecond\nthird' })
+  const explorer = mount(CodeExplorerView, {
+    props: { projectId: 2, repoName: 'Demo', refs: null, latestCommit: null, totalCommits: 1 },
+  })
+  await flushPromises()
+  await explorer.get('.readme-box a').trigger('click')
+  await flushPromises()
+  expect(explorer.get('.crumb-btn').text()).toBe('docs')
+  await explorer.get('.readme-box a').trigger('click')
+  await flushPromises()
+  expect(explorer.get('.crumb-current').text()).toBe('start.md')
+  expect(explorer.get('#readme-usage').text()).toBe('Usage')
+  expect(explorer.get('.readme-markdown').text()).toContain('示意图')
+  expect(explorer.get('a[target=_blank]').attributes('rel')).toBe('noopener noreferrer')
+  await explorer.get('a[href="#readme-usage"]').trigger('click')
+  await explorer.get('a[data-repo-href="../main.ts#L2-L3"]').trigger('click')
+  await flushPromises()
+  expect(explorer.get('.crumb-current').text()).toBe('main.ts')
+  expect(explorer.findAll('.highlighted .code-cell').map(cell => cell.text())).toEqual(['second', 'third'])
+  explorer.unmount()
+})
+
 it('keeps the latest tree, directory README and source, even after revisiting the same folder', async () => {
   const oldTree = deferred(), oldReadme = deferred(), oldSource = deferred()
   const files = ['README.md', 'src/a.py', 'b.py'].map(path => ({ path, oid: path }))

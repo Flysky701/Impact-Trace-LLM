@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { api, type AdminUserItem, type Project, type ProjectMemberAccess, type ProjectMemberItem, type User } from '../api'
+import UiIcon from './UiIcon.vue'
 
 const props = defineProps<{ projects: Project[]; projectId?: number; isAdmin: boolean }>()
 const emit = defineEmits<{ close: []; updated: [user?: User] }>()
@@ -98,7 +99,7 @@ function removeMember(member: ProjectMemberItem) {
 }
 
 function createUser() {
-  if (!props.isAdmin || !newUser.username.trim() || newUser.password.length < 8) return
+  if (!props.isAdmin || !newUser.username.trim() || newUser.password.length < 6) return
   void save(async () => {
     const created = await api<User>('/admin/users', 'POST', { ...newUser, username: newUser.username.trim() })
     Object.assign(newUser, { username: '', password: '', role: 'user' })
@@ -112,7 +113,7 @@ function editUser(user: AdminUserItem) {
 }
 
 function updateUser(user: AdminUserItem) {
-  if (!props.isAdmin || (!change.role && !change.password) || (change.password && change.password.length < 8)) return
+  if (!props.isAdmin || (!change.role && !change.password) || (change.password && change.password.length < 6)) return
   void save(async () => {
     const updated = await api<User>(`/admin/users/${user.id}`, 'PATCH', {
       ...(change.role ? { role: change.role } : {}),
@@ -129,8 +130,8 @@ function updateUser(user: AdminUserItem) {
   <div class="modal-mask" role="dialog" aria-modal="true" aria-label="成员与权限" @click.self="emit('close')" @keydown.esc="emit('close')">
     <section class="card access-panel">
       <header class="card-head row-between">
-        <h2 class="card-title">{{ isAdmin ? '成员与权限' : '仓库成员' }}</h2>
-        <button type="button" class="icon-close" aria-label="关闭成员与权限" @click="emit('close')">✕</button>
+        <h2 class="card-title icon-label"><UiIcon name="users" :size="17" />{{ isAdmin ? '成员与权限' : '仓库成员' }}</h2>
+        <button type="button" class="icon-close" aria-label="关闭成员与权限" @click="emit('close')"><UiIcon name="close" /></button>
       </header>
       <div class="pad-md stack-md access-body">
         <nav class="pill-group" aria-label="权限管理范围">
@@ -156,7 +157,7 @@ function updateUser(user: AdminUserItem) {
                   <select :value="member.access_level" :aria-label="`${member.username} 的仓库权限`" :disabled="saving" @change="changeMember(member, $event)">
                     <option v-for="(label, access) in accessLabels" :key="access" :value="access">{{ label }}</option>
                   </select>
-                  <button class="btn btn-sm" type="button" :disabled="saving" :aria-label="`移除 ${member.username}`" @click="removeMember(member)">移除</button>
+                  <button class="btn btn-sm" type="button" :disabled="saving" :aria-label="`移除 ${member.username}`" @click="removeMember(member)"><UiIcon name="trash" :size="14" />移除</button>
                 </div>
               </li>
             </ul>
@@ -172,7 +173,7 @@ function updateUser(user: AdminUserItem) {
                   <option v-for="(label, access) in accessLabels" :key="access" :value="access">{{ label }}</option>
                 </select>
               </label>
-              <button class="btn btn-primary" type="submit" :disabled="!assignment.user_id || saving">添加成员</button>
+              <button class="btn btn-primary" type="submit" :disabled="!assignment.user_id || saving"><UiIcon name="plus" />添加成员</button>
             </form>
           </template>
         </template>
@@ -197,23 +198,23 @@ function updateUser(user: AdminUserItem) {
                   </select>
                 </label>
                 <label>重置密码
-                  <input v-model="change.password" name="resetPassword" type="password" minlength="8" maxlength="256" autocomplete="new-password" :disabled="saving" placeholder="留空保留当前密码" />
+                  <input v-model="change.password" name="resetPassword" type="password" minlength="6" maxlength="256" autocomplete="new-password" :disabled="saving" placeholder="留空保留当前密码" />
                 </label>
                 <button class="btn btn-primary" type="submit" :disabled="saving || (!change.role && !change.password)">保存修改</button>
-                <button class="btn" type="button" :disabled="saving" @click="editing = null; change.password = ''">取消</button>
+                <button class="btn" type="button" :disabled="saving" @click="editing = null; change.password = ''"><UiIcon name="close" />取消</button>
               </form>
             </li>
           </ul>
           <form class="access-form" aria-label="新建用户" @submit.prevent="createUser">
             <label>账号<input v-model.trim="newUser.username" name="newUsername" required maxlength="80" :disabled="saving" /></label>
-            <label>密码<input v-model="newUser.password" name="newPassword" type="password" required minlength="8" maxlength="256" autocomplete="new-password" :disabled="saving" /></label>
+            <label>密码<input v-model="newUser.password" name="newPassword" type="password" required minlength="6" maxlength="256" autocomplete="new-password" :disabled="saving" /></label>
             <label>身份
               <select v-model="newUser.role" name="newUserRole" :disabled="saving">
                 <option value="user">普通用户</option>
                 <option value="admin">系统管理员</option>
               </select>
             </label>
-            <button class="btn btn-primary" type="submit" :disabled="saving">新建用户</button>
+            <button class="btn btn-primary" type="submit" :disabled="saving"><UiIcon name="plus" />新建用户</button>
           </form>
         </template>
       </div>

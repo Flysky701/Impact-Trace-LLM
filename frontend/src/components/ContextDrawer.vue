@@ -6,6 +6,7 @@ import {
   type SendChatMessagePayload, type SendChatMessageResponse,
 } from '../api'
 import { createProjectChatCache, loadProjectChats, projectChatCacheKey, refreshProjectChats, runChatAction, type ProjectChatState } from '../projectChats'
+import UiIcon from './UiIcon.vue'
 
 const props = withDefaults(defineProps<{
   projectId: number; userId?: number; focus: DrawerFocus; notes: MaintenanceNote[]; canManageNotes?: boolean
@@ -247,13 +248,13 @@ async function openNote(note: MaintenanceNote) {
         <h3>{{ focus.title }}</h3>
         <span v-if="focus.subtitle" class="muted">{{ focus.subtitle }}</span>
       </div>
-      <button type="button" class="icon-close" aria-label="关闭详情抽屉" @click="emit('close')">✕</button>
+      <button type="button" class="icon-close" aria-label="关闭详情抽屉" @click="emit('close')"><UiIcon name="close" /></button>
     </header>
 
     <nav class="drawer-tabs pill-group" aria-label="问答与批注页签">
-      <button type="button" class="tab-pill" :class="{ active: shownTab === 'chat' }" :aria-pressed="shownTab === 'chat'" @click="chat.tab = 'chat'">对话问答</button>
-      <button type="button" class="tab-pill" :class="{ active: shownTab === 'notes' }" :aria-pressed="shownTab === 'notes'" @click="chat.tab = 'notes'">问题批注 ({{ shownNotes.length }})</button>
-      <button v-if="!globalFocus" type="button" class="tab-pill" :class="{ active: shownTab === 'details' }" :aria-pressed="shownTab === 'details'" @click="chat.tab = 'details'">当前详情</button>
+      <button type="button" class="tab-pill" :class="{ active: shownTab === 'chat' }" :aria-pressed="shownTab === 'chat'" @click="chat.tab = 'chat'"><UiIcon name="message" />对话问答</button>
+      <button type="button" class="tab-pill" :class="{ active: shownTab === 'notes' }" :aria-pressed="shownTab === 'notes'" @click="chat.tab = 'notes'"><UiIcon name="alert" />问题批注 ({{ shownNotes.length }})</button>
+      <button v-if="!globalFocus" type="button" class="tab-pill" :class="{ active: shownTab === 'details' }" :aria-pressed="shownTab === 'details'" @click="chat.tab = 'details'"><UiIcon name="layers" />当前详情</button>
     </nav>
 
     <div class="drawer-body" :class="{ 'drawer-body-chat': shownTab === 'chat' }">
@@ -261,9 +262,9 @@ async function openNote(note: MaintenanceNote) {
         <p v-if="focus.howPlain" class="drawer-text">{{ focus.howPlain }}</p>
         <p v-else-if="!focus.anchors.length" class="muted">当前上下文没有更多详情。</p>
         <div v-if="focus.anchors.length" class="row-gap">
-          <button v-for="(anchor, index) in focus.anchors" :key="index" type="button" class="code-chip"
+          <button v-for="(anchor, index) in focus.anchors" :key="index" type="button" class="code-chip icon-label"
             @click="emit('openAnchor', anchor, focus.revision)">
-            {{ anchor.path }}:L{{ anchor.line }}{{ anchor.end && anchor.end !== anchor.line ? `–${anchor.end}` : '' }}
+            <UiIcon name="file-code" :size="13" />{{ anchor.path }}:L{{ anchor.line }}{{ anchor.end && anchor.end !== anchor.line ? `–${anchor.end}` : '' }}
           </button>
         </div>
       </section>
@@ -274,14 +275,14 @@ async function openNote(note: MaintenanceNote) {
             <option v-if="!chat.activeThread" value="" disabled>{{ chat.threads.length ? '选择对话' : '暂无对话' }}</option>
             <option v-for="thread in chat.threads" :key="thread.id" :value="thread.id">{{ thread.title }}</option>
           </select>
-          <button type="button" aria-label="新建对话" :disabled="chatDisabled" @click="createThread">+ 新建</button>
-          <button type="button" aria-label="删除对话" :disabled="chatDisabled || !chat.activeThread" @click="deleteThread">删除</button>
+          <button type="button" aria-label="新建对话" :disabled="chatDisabled" @click="createThread"><UiIcon name="plus" />新建</button>
+          <button type="button" aria-label="删除对话" :disabled="chatDisabled || !chat.activeThread" @click="deleteThread"><UiIcon name="trash" :size="14" />删除</button>
           <span class="chat-version" :title="revision"><span>当前问答版本 · </span>{{ shortRevision(revision) }}</span>
         </div>
         <p v-if="previousRevision" aria-live="polite" class="chat-version-notice">已从 {{ shortRevision(previousRevision) }} 切换版本，历史消息保留原版本。</p>
         <div v-if="chat.error" class="alert-bar err" role="alert">
           {{ chat.error }}
-          <button v-if="!chat.loaded" type="button" class="btn btn-sm" @click="loadProjectChats(chat)">重试加载</button>
+          <button v-if="!chat.loaded" type="button" class="btn btn-sm" @click="loadProjectChats(chat)"><UiIcon name="refresh" />重试加载</button>
         </div>
         <div ref="messageLog" class="chat-messages" role="log" aria-label="对话记录">
           <p v-if="chat.pending === 'load'" class="muted" role="status">正在加载对话…</p>
@@ -300,8 +301,8 @@ async function openNote(note: MaintenanceNote) {
             <div v-else class="chat-markdown" v-html="message.html"></div>
             <ul v-if="message.meta.keyPoints?.length"><li v-for="(point, index) in message.meta.keyPoints" :key="index">{{ point }}</li></ul>
             <div v-if="message.meta.anchors?.length" class="row-gap">
-              <button v-for="(anchor, index) in message.meta.anchors" :key="index" type="button" class="code-chip"
-                @click="emit('openAnchor', anchor, message.meta.revision || 'HEAD')">{{ anchor.path }}:L{{ anchor.line }}</button>
+              <button v-for="(anchor, index) in message.meta.anchors" :key="index" type="button" class="code-chip icon-label"
+                @click="emit('openAnchor', anchor, message.meta.revision || 'HEAD')"><UiIcon name="file-code" :size="13" />{{ anchor.path }}:L{{ anchor.line }}</button>
             </div>
           </article>
           <template v-if="chat.pendingQuestion">
@@ -318,7 +319,7 @@ async function openNote(note: MaintenanceNote) {
         <form class="chat-composer" @submit.prevent="ask()">
           <div v-if="!globalFocus" class="chat-context">
             <span :title="focus.title">当前上下文：{{ focus.title }}</span>
-            <button type="button" @click="emit('clearFocus')">× 切回全仓</button>
+            <button type="button" @click="emit('clearFocus')"><UiIcon name="close" :size="13" />切回全仓</button>
           </div>
           <div class="chat-input-row">
             <textarea ref="questionInput" v-model="chat.draftQuestion" name="drawerQuestion" aria-label="问题" maxlength="1500" rows="1"
@@ -326,9 +327,7 @@ async function openNote(note: MaintenanceNote) {
               @compositionstart="composing = true" @compositionend="composing = false" @blur="composing = false"
               @keydown.enter="onEnter"></textarea>
             <button type="submit" class="btn btn-primary chat-send" :disabled="chatDisabled || !chat.draftQuestion.trim()">
-              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" />
-              </svg>发送
+              <UiIcon name="send" />发送
             </button>
           </div>
         </form>
@@ -337,7 +336,7 @@ async function openNote(note: MaintenanceNote) {
       <section v-else class="drawer-block" aria-label="问题批注">
         <div class="row-between">
           <h4 class="block-label">批注（{{ shownNotes.length }}）</h4>
-          <button v-if="canManageNotes" type="button" class="btn btn-sm" :disabled="savingNote" @click="setNoteForm(!showNoteForm)">{{ showNoteForm ? '收起' : '+ 新建批注' }}</button>
+          <button v-if="canManageNotes" type="button" class="btn btn-sm" :disabled="savingNote" @click="setNoteForm(!showNoteForm)"><UiIcon :name="showNoteForm ? 'close' : 'plus'" />{{ showNoteForm ? '收起' : '新建批注' }}</button>
         </div>
         <div class="row-between">
           <div class="pill-group" aria-label="批注范围">
@@ -364,12 +363,12 @@ async function openNote(note: MaintenanceNote) {
           <p>{{ note.content }}</p>
           <div class="row-gap">
             <small class="muted">{{ note.author_username }} · {{ note.resolved ? '已解决' : '未解决' }}</small>
-            <button v-if="note.file_path" class="code-chip" type="button" @click="openNote(note)">{{ note.file_path }}{{ note.line_number ? `:L${note.line_number}` : '' }}</button>
+            <button v-if="note.file_path" class="code-chip icon-label" type="button" @click="openNote(note)"><UiIcon name="file-code" :size="13" />{{ note.file_path }}{{ note.line_number ? `:L${note.line_number}` : '' }}</button>
           </div>
           <div v-if="canManageNotes" class="row-gap">
             <button class="btn btn-sm" type="button" :disabled="savingNote" @click="setNoteForm(true, note)">编辑批注</button>
             <button class="btn btn-sm" type="button" :disabled="savingNote" @click="resolveNote(note)">{{ note.resolved ? '重新打开' : '标记已解决' }}</button>
-            <button class="btn btn-sm" type="button" :disabled="savingNote" @click="deleteNote(note)">删除</button>
+            <button class="btn btn-sm" type="button" :disabled="savingNote" @click="deleteNote(note)"><UiIcon name="trash" :size="14" />删除</button>
           </div>
         </article>
       </section>

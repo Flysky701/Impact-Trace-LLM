@@ -39,6 +39,7 @@ export interface FlowGraphDiff {
 <script setup lang="ts">
 import { Graph, layout, type Point } from '@dagrejs/dagre'
 import { computed, ref, useId, watch } from 'vue'
+import UiIcon, { type IconName } from './UiIcon.vue'
 
 const props = defineProps<{
   title: string
@@ -56,9 +57,9 @@ type Revision = FlowGraphSide['revision']
 type Focus = { revision: Revision; node: FlowGraphNode }
 const modes = { compare: '前后对照', old_marked: '旧图标红', base_raw: '原始旧图' }
 const revisions = { base: '旧版', head: '新版' }
-const kinds = {
-  entry: ['▶', '入口'], branch: ['◇', '分支'], loop: ['↻', '循环'], try: ['!', '异常'],
-  call: ['↗', '调用'], action: ['≡', '步骤'], return: ['↩', '返回'], exit: ['■', '出口'],
+const kinds: Record<FlowGraphNode['kind'], [IconName, string]> = {
+  entry: ['play', '入口'], branch: ['git-branch', '分支'], loop: ['refresh', '循环'], try: ['alert', '异常'],
+  call: ['arrow-right', '调用'], action: ['workflow', '步骤'], return: ['arrow-left', '返回'], exit: ['square', '出口'],
 }
 const changes = { modified: '修改', deleted: '删除', added: '新增' }
 const mode = ref<keyof typeof modes>('compare')
@@ -266,12 +267,12 @@ function preventDragClick(event: MouseEvent) {
   <section class="flow-diff-canvas card" :data-mode="mode">
     <header class="card-head">
       <div class="flow-title">
-        <h3>{{ title }}</h3>
+        <h3 class="icon-label"><UiIcon name="workflow" :size="17" />{{ title }}</h3>
         <div class="row-gap muted"><code>{{ symbolName }}</code><code>{{ path }}</code></div>
       </div>
       <div class="row-gap flow-versions">
         <span class="sha-chip" :title="baseSha">基准 base <code>{{ shortSha(baseSha) }}</code></span>
-        <span class="muted" aria-hidden="true">→</span>
+        <UiIcon name="arrow-right" class="muted" />
         <span class="sha-chip" :title="headSha">目标 head <code>{{ shortSha(headSha) }}</code></span>
       </div>
     </header>
@@ -281,15 +282,16 @@ function preventDragClick(event: MouseEvent) {
           :aria-pressed="mode === key" @click="mode = key">{{ label }}</button>
       </div>
       <div class="row-gap">
+        <button v-if="selected" type="button" class="btn btn-sm" @click="selected = null"><UiIcon name="close" />取消选中</button>
         <div class="flow-tool-group" role="group" aria-label="布局方向">
           <button class="btn btn-sm" type="button" :aria-pressed="direction === 'TB'" @click="direction = 'TB'">纵向 TB</button>
           <button class="btn btn-sm" type="button" :aria-pressed="direction === 'LR'" @click="direction = 'LR'">横向 LR</button>
         </div>
         <div class="flow-tool-group" role="group" aria-label="画布缩放">
-          <button class="btn btn-sm" type="button" :disabled="empty" @click="zoom(1 / 1.2)">缩小 -</button>
+          <button class="btn btn-sm" type="button" :disabled="empty" @click="zoom(1 / 1.2)"><UiIcon name="minus" :size="14" />缩小</button>
           <button class="btn btn-sm flow-scale" type="button" title="重置为 100%" :disabled="empty" @click="center(1)">{{ Math.round(camera.scale * 100) }}%</button>
-          <button class="btn btn-sm" type="button" :disabled="empty" @click="zoom(1.2)">放大 +</button>
-          <button class="btn btn-sm" type="button" :disabled="empty" @click="center(fitScale)">适应画布</button>
+          <button class="btn btn-sm" type="button" :disabled="empty" @click="zoom(1.2)"><UiIcon name="plus" :size="14" />放大</button>
+          <button class="btn btn-sm" type="button" :disabled="empty" @click="center(fitScale)"><UiIcon name="maximize" :size="14" />适应画布</button>
         </div>
       </div>
     </div>
@@ -351,7 +353,7 @@ function preventDragClick(event: MouseEvent) {
                   @click="openSource(pane.revision, node)"
                   @keydown.enter.space.prevent="!$event.repeat && openSource(pane.revision, node)">
                   <span class="flow-meta">
-                    <span class="flow-kind"><b aria-hidden="true">{{ kinds[node.kind][0] }}</b>{{ kinds[node.kind][1] }}</span>
+                    <span class="flow-kind"><UiIcon :name="kinds[node.kind][0]" />{{ kinds[node.kind][1] }}</span>
                     <span v-if="change" class="badge flow-status">{{ changes[change] }}</span>
                     <span v-if="diff && node.matchStatus === 'ambiguous'" class="badge badge-amber">待确认对应</span>
                     <code>L{{ node.line }}<template v-if="node.endLine !== node.line">-L{{ node.endLine }}</template></code>
@@ -425,11 +427,7 @@ function preventDragClick(event: MouseEvent) {
   outline: 2px solid var(--accent); outline-offset: 3px; box-shadow: 0 0 0 7px var(--focus-ring), var(--card-shadow);
 }
 .flow-meta, .flow-kind { display: flex; align-items: center; gap: 5px; color: var(--secondary); white-space: nowrap; font-size: 12px; }
-.flow-kind { font-weight: 650; }
-.flow-kind b { width: 16px; text-align: center; line-height: 16px; font-size: 15px; }
-.kind-branch b { font-size: 19px; }
-.kind-try b { border: 1px solid; border-radius: 50%; font-size: 12px; line-height: 14px; }
-.kind-entry b, .kind-exit b { font-size: 11px; }
+.flow-kind { display: inline-flex; font-weight: 650; }
 .flow-meta code { margin-left: auto; color: var(--muted); font-size: 11px; }
 .flow-meta .badge { padding: 1px 5px; }
 .flow-status { background: var(--surface); color: var(--ink); box-shadow: inset 0 0 0 1px var(--stroke); }

@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { api, type Anchor, type DataEntityNode, type DrawerFocus, type ImpactTopology, type MacroFlow, type MaintenanceNote, type RepoTopology } from '../api'
 import TopologyCanvas, { type TopologyCrumb, type TopologyTone } from './TopologyCanvas.vue'
+import UiIcon from './UiIcon.vue'
 
 const props = withDefaults(defineProps<{
   projectId: number
@@ -18,6 +19,7 @@ const emit = defineEmits<{
 const topology = ref<RepoTopology | null>(null)
 const loading = ref(false)
 const failed = ref(false)
+const reload = ref(0)
 const mode = ref<'architecture' | 'flows' | 'data'>('architecture')
 const moduleId = ref('')
 const submoduleId = ref('')
@@ -25,7 +27,7 @@ const selectedId = ref('')
 const flowScope = ref('')
 const flowSection = ref<HTMLElement | null>(null)
 
-watch(() => [props.projectId, props.revision] as const, async ([projectId, revision], _, onCleanup) => {
+watch(() => [props.projectId, props.revision, reload.value] as const, async ([projectId, revision], _, onCleanup) => {
   let active = true
   onCleanup(() => { active = false })
   topology.value = null
@@ -182,7 +184,7 @@ function describeEntity(node: DataEntityNode) {
   ].filter(Boolean).join(' · '))
   const constraints = graph.edges.filter(edge => edge.kind === 'foreignKey' && (edge.from === node.id || edge.to === node.id))
     .map(edge => [
-      `${table(edge.from)}.${edge.childColumns?.join('、') || '?'} → ${table(edge.to)}.${edge.parentColumns?.join('、') || '?'}`,
+      `${table(edge.from)}.${edge.childColumns?.join('、') || '?'} 引用 ${table(edge.to)}.${edge.parentColumns?.join('、') || '?'}`,
       edge.onDelete && 'onDelete ' + edge.onDelete, edge.onUpdate && 'onUpdate ' + edge.onUpdate,
     ].filter(Boolean).join(' · '))
   return [`字段（${fields.length}/${node.fieldCount}）`, ...fields, '', '外键约束', ...(constraints.length ? constraints : ['无'])].join('\n')
@@ -235,16 +237,20 @@ function inspectStep(flow: MacroFlow, step: MacroFlow['steps'][number]) {
 <template>
   <section class="stack-md architecture-view" aria-label="仓库架构">
     <p v-if="loading" class="empty-box" role="status">正在整理仓库拓扑…</p>
-    <p v-else-if="failed" class="empty-box">暂时无法显示仓库拓扑。</p>
+    <p v-else-if="failed" class="empty-box">
+      暂时无法显示仓库拓扑。
+      <button type="button" class="btn btn-sm" @click="reload++"><UiIcon name="refresh" />重试</button>
+    </p>
     <template v-else-if="topology">
       <header class="architecture-toolbar">
         <nav class="pill-group" aria-label="拓扑模式">
-          <button type="button" class="tab-pill" :class="{ active: mode === 'architecture' }" :aria-pressed="mode === 'architecture'" @click="setMode('architecture')">分层架构拓扑</button>
-          <button type="button" class="tab-pill" :class="{ active: mode === 'flows' }" :aria-pressed="mode === 'flows'" @click="setMode('flows')">宏观业务流程</button>
-          <button type="button" class="tab-pill" :class="{ active: mode === 'data' }" :aria-pressed="mode === 'data'" @click="setMode('data')">数据模型拓扑</button>
+          <button type="button" class="tab-pill" :class="{ active: mode === 'architecture' }" :aria-pressed="mode === 'architecture'" @click="setMode('architecture')"><UiIcon name="layers" />分层架构拓扑</button>
+          <button type="button" class="tab-pill" :class="{ active: mode === 'flows' }" :aria-pressed="mode === 'flows'" @click="setMode('flows')"><UiIcon name="workflow" />宏观业务流程</button>
+          <button type="button" class="tab-pill" :class="{ active: mode === 'data' }" :aria-pressed="mode === 'data'" @click="setMode('data')"><UiIcon name="database" />数据模型拓扑</button>
         </nav>
         <p class="muted">{{ topology.language }} · {{ topology.stats.files }} 个文件 · {{ topology.stats.lines }} 行 <code v-if="topology.commit" :title="topology.commit">· {{ topology.commit.slice(0, 8) }}</code></p>
-        <button v-if="mode === 'architecture' && components" type="button" class="btn btn-sm flow-jump" @click="jumpToFlows">↓ 跳转下方流程</button>
+        <button type="button" class="btn btn-sm" @click="reload++"><UiIcon name="refresh" />刷新拓扑</button>
+        <button v-if="mode === 'architecture' && components" type="button" class="btn btn-sm flow-jump" @click="jumpToFlows"><UiIcon name="arrow-down" />跳转下方流程</button>
       </header>
 
       <TopologyCanvas v-if="mode !== 'flows'" :nodes="nodes" :edges="edges" :selected-id="selectedId"
@@ -269,7 +275,7 @@ function inspectStep(flow: MacroFlow, step: MacroFlow['steps'][number]) {
           <ol>
             <li v-for="step in flow.steps" :key="step.stepNo">
               <button class="btn" type="button" @click="inspectStep(flow, step)">{{ step.what }}</button>
-              <button v-if="step.anchors[0]" class="code-chip" type="button" @click="emit('openCode', step.anchors[0], version)">源码 · L{{ step.anchors[0].line }}</button>
+              <button v-if="step.anchors[0]" class="code-chip icon-label" type="button" @click="emit('openCode', step.anchors[0], version)"><UiIcon name="file-code" :size="13" />源码 · L{{ step.anchors[0].line }}</button>
               <p v-if="step.why || step.howPlain" class="muted">{{ [step.why, step.howPlain].filter(Boolean).join(' · ') }}</p>
             </li>
           </ol>

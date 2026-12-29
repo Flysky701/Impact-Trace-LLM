@@ -4,6 +4,7 @@ import { api, type Commit, type DrawerFocus, type MaintenanceNote, type RepoRefs
 import MarkdownPreview from './MarkdownPreview.vue'
 import HtmlFilePreview from './HtmlFilePreview.vue'
 import PdfFilePreview from './PdfFilePreview.vue'
+import UiIcon from './UiIcon.vue'
 
 const props = defineProps<{
   projectId: number
@@ -296,12 +297,12 @@ async function copyCode() {
     <div class="code-toolbar">
       <div class="toolbar-left">
         <div class="ref-select-wrap">
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M9.5 3.25a2.25 2.25 0 1 1 3 2.122V6A2.5 2.5 0 0 1 10 8.5H6a1 1 0 0 0-1 1v1.128a2.251 2.251 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.5 0v1.836A2.493 2.493 0 0 1 6 7h4a1 1 0 0 0 1-1v-.628A2.25 2.25 0 0 1 9.5 3.25Z"/></svg>
+          <UiIcon name="git-branch" />
           <select :value="activeRef" name="codeRefSelect" aria-label="切换分支或版本" @change="loadTree(($event.target as HTMLSelectElement).value)">
             <option value="WORKTREE">工作区（含未提交改动）</option>
             <optgroup v-if="refs?.branches?.length" label="分支">
               <option v-for="b in refs.branches" :key="b.name" :value="b.name">
-                {{ b.name }}{{ b.current ? ' • 当前' : '' }}
+                {{ b.name }}{{ b.current ? ' · 当前' : '' }}
               </option>
             </optgroup>
             <optgroup v-if="refs?.tags?.length" label="标签">
@@ -316,7 +317,7 @@ async function copyCode() {
         <nav class="repo-crumbs" aria-label="路径导航">
           <button type="button" class="crumb-root" @click="enterDir('')">{{ repoName }}</button>
           <template v-for="bc in breadcrumbs" :key="bc.path">
-            <span class="crumb-sep">/</span>
+            <UiIcon name="chevron-right" class="crumb-sep" :size="13" />
             <span v-if="bc.isLast && (activeSource || activePdf)" class="crumb-current">{{ bc.label }}</span>
             <button v-else type="button" class="crumb-btn" @click="enterDir(bc.path)">{{ bc.label }}</button>
           </template>
@@ -332,7 +333,7 @@ async function copyCode() {
           @input="closeFile"
         />
         <button type="button" class="btn" @click="emit('openCommits')">
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M11.93 8.5a4.002 4.002 0 0 1-7.86 0H.75a.75.75 0 0 1 0-1.5h3.32a4.002 4.002 0 0 1 7.86 0h3.32a.75.75 0 0 1 0 1.5Zm-1.43-.75a2.5 2.5 0 1 0-5 0 2.5 2.5 0 0 0 5 0Z"/></svg>
+          <UiIcon name="git-commit" />
           <strong>{{ totalCommits }}</strong> 次提交
         </button>
       </div>
@@ -341,7 +342,7 @@ async function copyCode() {
     <div v-if="activePdf" class="card code-box">
       <div class="code-box-head">
         <div class="row-gap">
-          <button type="button" class="btn btn-sm" @click="enterDir(currentDir)">← 返回目录</button>
+          <button type="button" class="btn btn-sm" @click="enterDir(currentDir)"><UiIcon name="arrow-left" />返回目录</button>
           <code class="mono-path">{{ activePdf.path }}</code>
         </div>
       </div>
@@ -351,7 +352,7 @@ async function copyCode() {
     <div v-else-if="activeSource" class="card code-box">
       <div class="code-box-head">
         <div class="row-gap">
-          <button type="button" class="btn btn-sm" @click="enterDir(currentDir)">← 返回目录</button>
+          <button type="button" class="btn btn-sm" @click="enterDir(currentDir)"><UiIcon name="arrow-left" />返回目录</button>
           <code class="mono-path">{{ activeSource.path }}</code>
           <span class="muted">{{ sourceLines.length }} 行</span>
           <span v-if="activeHighlight" class="badge badge-blue">L{{ activeHighlight[0] }}–{{ activeHighlight[1] }}</span>
@@ -372,7 +373,7 @@ async function copyCode() {
           class="code-line-row"
           :class="{ highlighted: activeHighlight && idx + 1 >= activeHighlight[0] && idx + 1 <= activeHighlight[1] }"
         ><span v-if="canManageNotes || lineNotes.size" class="line-actions">
-            <button v-if="canManageNotes" type="button" class="line-add" :aria-label="`标注第 ${idx + 1} 行`" @click="inspectLine(idx + 1)">+</button>
+            <button v-if="canManageNotes" type="button" class="line-add" :aria-label="`标注第 ${idx + 1} 行`" @click="inspectLine(idx + 1)"><UiIcon name="plus" :size="12" /></button>
             <button v-if="lineNotes.has(idx + 1)" type="button" class="badge badge-red line-note" :aria-label="`查看第 ${idx + 1} 行的 ${lineNotes.get(idx + 1)} 处批注`" @click="inspectLine(idx + 1)">{{ lineNotes.get(idx + 1) }}</button>
           </span><span class="gutter-ln">{{ idx + 1 }}</span><span class="code-cell">{{ ln }}</span></div></code></pre>
       </div>
@@ -392,7 +393,7 @@ async function copyCode() {
         </div>
 
         <button v-if="currentDir && !filterText" type="button" class="tree-row up-row" @click="enterDir(currentDir.includes('/') ? currentDir.slice(0, currentDir.lastIndexOf('/')) : '')">
-          <span class="tree-icon">..</span>
+          <UiIcon name="arrow-up-left" :size="16" />
           <span class="tree-name">返回上级</span>
         </button>
 
@@ -406,12 +407,8 @@ async function copyCode() {
           class="tree-row"
           @click="item.kind === 'dir' ? enterDir(item.path) : openFile(item.path)"
         >
-          <svg v-if="item.kind === 'dir'" class="icon-dir" viewBox="0 0 16 16" width="16" height="16" fill="currentColor">
-            <path d="M1.75 1A1.75 1.75 0 0 0 0 2.75v10.5C0 14.216.784 15 1.75 15h12.5A1.75 1.75 0 0 0 16 13.25v-8.5A1.75 1.75 0 0 0 14.25 3H7.5a.25.25 0 0 1-.2-.1l-.9-1.2C6.07 1.26 5.55 1 5 1H1.75Z"/>
-          </svg>
-          <svg v-else class="icon-file" viewBox="0 0 16 16" width="16" height="16" fill="currentColor">
-            <path d="M2 1.75C2 .784 2.784 0 3.75 0h6.586c.464 0 .909.184 1.237.513l2.914 2.914c.329.328.513.773.513 1.237v9.586A1.75 1.75 0 0 1 13.25 16h-9.5A1.75 1.75 0 0 1 2 14.25Zm1.75-.25a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h9.5a.25.25 0 0 0 .25-.25V6h-2.75A1.75 1.75 0 0 1 9 4.25V1.5Zm6.75.062V4.25c0 .138.112.25.25.25h2.688l-.011-.013-2.914-2.914-.013-.011Z"/>
-          </svg>
+          <UiIcon v-if="item.kind === 'dir'" name="folder" class="icon-dir" :size="16" />
+          <UiIcon v-else name="file-code" class="icon-file" :size="16" />
           <span class="tree-name" :class="{ bold: item.kind === 'dir' }">{{ item.name }}</span>
         </button>
       </div>

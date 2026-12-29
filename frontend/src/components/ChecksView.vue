@@ -72,6 +72,7 @@ export interface ChecksPayload {
 
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
+import UiIcon from './UiIcon.vue'
 
 const props = defineProps<{
   checks: ChecksPayload | null
@@ -200,9 +201,9 @@ function submitCoverage() {
     <template v-else-if="coverage && diagnostics">
       <header class="card row-between comparison" aria-label="当前比较">
         <div class="row-gap">
-          <h2 class="card-title">任务 #{{ checks.task_id }}</h2>
+          <h2 class="card-title icon-label"><UiIcon name="shield-check" :size="17" />任务 #{{ checks.task_id }}</h2>
           <code class="sha-chip" :title="checks.base_sha">{{ checks.base_sha.slice(0, 7) }}</code>
-          <span class="muted" aria-label="比较至">→</span>
+          <span class="muted" aria-label="比较至"><UiIcon name="arrow-right" /></span>
           <code class="sha-chip" :title="checks.head_sha">{{ worktree ? 'WORKTREE' : checks.head_sha.slice(0, 7) }}</code>
         </div>
         <div class="row-gap muted">
@@ -220,7 +221,7 @@ function submitCoverage() {
             </span>
           </div>
           <button v-if="mayImport" type="button" class="btn btn-sm" :aria-expanded="importOpen" @click="importOpen = !importOpen">
-            {{ importOpen ? '收起导入表单' : '导入覆盖率报告' }}
+            <UiIcon :name="importOpen ? 'close' : 'plus'" />{{ importOpen ? '收起导入表单' : '导入覆盖率报告' }}
           </button>
         </header>
         <div class="pad-md stack-md">
@@ -276,7 +277,9 @@ function submitCoverage() {
               </label>
               <p v-if="formError" role="alert" class="alert-bar danger">{{ formError }}</p>
               <div class="row-end">
-                <button type="submit" class="btn btn-primary" :disabled="importing || reading">{{ importing ? '正在导入…' : '导入覆盖率报告' }}</button>
+                <button type="submit" class="btn btn-primary" :disabled="importing || reading">
+                  <UiIcon v-if="importError" name="refresh" />{{ importing ? '正在导入…' : importError ? '重试导入' : '导入覆盖率报告' }}
+                </button>
               </div>
             </form>
           </template>
@@ -344,7 +347,7 @@ function submitCoverage() {
 
         <section class="card" aria-label="模型建议新增/补充测试">
           <header class="card-head">
-            <h3 class="card-title">模型建议新增/补充测试</h3>
+            <h3 class="card-title icon-label"><UiIcon name="sparkles" />模型建议新增/补充测试</h3>
             <span class="badge badge-blue">建议项 · 非仓库已有测试</span>
           </header>
           <p v-if="!checks.suggestedTests.length" class="empty-box">暂无新增或补充测试建议。</p>
@@ -384,12 +387,14 @@ function submitCoverage() {
           </div>
           <div v-if="diagnostics.unresolvedCallCount || diagnostics.unresolvedCalls.length" class="stack-sm calls">
             <button type="button" class="btn btn-sm" :aria-expanded="callsOpen" @click="callsOpen = !callsOpen">
-              {{ callsOpen ? '收起' : '展开' }}未解析动态调用 <span class="badge">{{ diagnostics.unresolvedCallCount }}</span>
+              <UiIcon name="chevron-right" class="calls-chevron" />{{ callsOpen ? '收起' : '展开' }}未解析动态调用 <span class="badge">{{ diagnostics.unresolvedCallCount }}</span>
             </button>
             <template v-if="callsOpen">
               <p v-if="!diagnostics.unresolvedCalls.length" class="muted">未提供调用位置。</p>
               <div v-for="(call, index) in diagnostics.unresolvedCalls" :key="index" class="row-between">
-                <code>{{ call.caller }} → {{ call.target }}</code>
+                <code class="icon-label" :aria-label="`${call.caller} 调用 ${call.target}`">
+                  <span>{{ call.caller }}</span><UiIcon name="arrow-right" :size="14" /><span>{{ call.target }}</span>
+                </code>
                 <span class="badge">{{ call.revision === 'base' ? '旧版' : '新版' }}</span>
                 <button type="button" class="code-chip"
                   @click="emit('openSource', { path: call.path, line: call.line, revision: call.revision || 'head', label: `${call.caller} -> ${call.target}` })">
@@ -441,6 +446,7 @@ dd, .comparison strong { font-variant-numeric: tabular-nums; }
 .test-location { display: grid; gap: 3px; color: var(--accent); }
 .suggestions { padding: 12px 16px 12px 36px; white-space: pre-wrap; }
 .suggestions li::marker { color: var(--blue-fg); font-weight: 600; }
+.calls [aria-expanded="true"] .calls-chevron { transform: rotate(90deg); }
 .calls .btn { align-self: flex-start; }
 @media (max-width: 960px) {
   .split-2 { grid-template-columns: minmax(0, 1fr); }

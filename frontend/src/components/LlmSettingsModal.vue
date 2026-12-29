@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, type LlmPreset, type LlmSettings } from '../api'
+import UiIcon from './UiIcon.vue'
 
 const props = defineProps<{
   settings: LlmSettings | null
@@ -122,8 +123,8 @@ async function save() {
   <div class="modal-mask" role="dialog" aria-modal="true" aria-label="AI 设置" @click.self="emit('close')">
     <div class="card modal-panel">
       <div class="card-head">
-        <span class="card-title">AI 模型接口</span>
-        <button type="button" class="icon-close" aria-label="关闭模型设置" @click="emit('close')">✕</button>
+        <span class="card-title icon-label"><UiIcon name="sparkles" :size="17" />AI 模型接口</span>
+        <button type="button" class="icon-close" aria-label="关闭模型设置" @click="emit('close')"><UiIcon name="close" /></button>
       </div>
 
       <div class="pad-md stack-md model-body">
@@ -186,7 +187,7 @@ async function save() {
                 <input v-model="form.model" name="llmModel" :disabled="busy" required />
               </label>
               <button type="button" class="btn" :disabled="busy || !form.base_url.trim()" @click="readModels">
-                {{ readingModels ? '正在读取…' : '读取模型列表' }}
+                <UiIcon name="refresh" />{{ readingModels ? '正在读取…' : '读取模型列表' }}
               </button>
             </div>
 
@@ -210,7 +211,7 @@ async function save() {
             </div>
 
             <div class="span-all row-end">
-              <button type="button" class="btn" :disabled="busy || !form.model.trim() || !form.base_url.trim()" @click="testConnection">测试连接</button>
+              <button type="button" class="btn" :disabled="busy || !form.model.trim() || !form.base_url.trim()" @click="testConnection"><UiIcon name="shield-check" />测试连接</button>
               <button type="submit" class="btn btn-primary" :disabled="busy">保存</button>
             </div>
           </form>

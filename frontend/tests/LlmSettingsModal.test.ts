@@ -29,6 +29,34 @@ it('closes on Escape and releases its listener on unmount', () => {
   expect(close).toHaveBeenCalledTimes(1)
 })
 
+it('切换预设后清除旧密钥，通过图标读取列表、重试连接和关闭弹窗', async () => {
+  const preset = { id: 'example', label: '示例服务', provider: 'gemini', base_url: 'https://example.invalid', model: 'sample' }
+  const request = vi.mocked(api)
+  request.mockResolvedValueOnce({ models: [] }).mockRejectedValueOnce(new Error('连接超时'))
+    .mockResolvedValueOnce({ model: preset.model, latency_ms: 12 })
+  const modal = mount(LlmSettingsModal, { props: { settings: { ...settings, presets: [preset] }, isAdmin: true } })
+  const key = modal.get<HTMLInputElement>('[name=llmApiKey]')
+  await key.setValue('placeholder')
+  await modal.get('.chip-btn').trigger('click')
+  expect(key.element.value).toBe('')
+  expect(modal.get('[role=status]').text()).toContain('示例服务')
+  await modal.get('[data-icon=refresh]').trigger('click')
+  await flushPromises()
+  expect(modal.get('[role=status]').text()).toContain('手动填写模型名称')
+  const check = modal.get('[data-icon=shield-check]')
+  await check.trigger('click')
+  await flushPromises()
+  expect(modal.get('[role=status].err').text()).toBe('连接超时')
+  await check.trigger('click')
+  await flushPromises()
+  expect(request).toHaveBeenLastCalledWith('/settings/llm/test', 'POST', {
+    provider: preset.provider, base_url: preset.base_url, model: preset.model, api_key: '', clear_key: false,
+  })
+  expect(modal.get('[role=status]').text()).toBe('连接正常 (sample · 12ms)')
+  await modal.get('[aria-label=关闭模型设置] [data-icon=close]').trigger('click')
+  expect(modal.emitted('close')).toEqual([[]])
+})
+
 it('reads models without a model name and saves only after the user selects one and submits', async () => {
   const request = vi.mocked(api)
   request.mockResolvedValueOnce({ models: [{ id: 'chosen-model', label: 'Chosen model' }] })

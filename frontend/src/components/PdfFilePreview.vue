@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { readPdf } from '../api'
+import UiIcon from './UiIcon.vue'
 
 const props = defineProps<{ projectId: number; revision: string; path: string }>()
 const url = ref('')
@@ -34,7 +35,7 @@ watch(() => [props.projectId, props.revision, props.path] as const, async ([id, 
     <template v-else-if="url">
       <p v-if="!supportsPdf">此浏览器无法内嵌显示 PDF，请下载查看。</p>
       <p v-else>如果预览未显示，可下载查看。</p>
-      <a class="btn btn-sm" :href="url" :download="path.split('/').at(-1)">下载 PDF</a>
+      <a class="btn btn-sm" :href="url" :download="path.split('/').at(-1)"><UiIcon name="download" />下载 PDF</a>
       <iframe v-if="supportsPdf" title="PDF 预览" :src="url" referrerpolicy="no-referrer" />
     </template>
     <p v-else role="status">正在读取 PDF…</p>

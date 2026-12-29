@@ -8,6 +8,7 @@ import {
 import TopologyCanvas from './TopologyCanvas.vue'
 import FlowDiffCanvas from './FlowDiffCanvas.vue'
 import ChecksView from './ChecksView.vue'
+import UiIcon from './UiIcon.vue'
 
 const props = withDefaults(defineProps<{
   projectId: number
@@ -609,12 +610,15 @@ async function noteRisk(point: Risk, index: number) {
 
 <template>
   <div class="pr-view">
-    <div v-if="error" class="alert-bar err" role="alert">{{ error }}</div>
+    <div v-if="error" class="alert-bar err" role="alert">
+      <span class="icon-label"><UiIcon name="alert" />{{ error }}</span>
+      <button type="button" class="icon-close" aria-label="关闭提示" @click="error = ''"><UiIcon name="close" /></button>
+    </div>
 
     <template v-if="screen === 'list'">
       <header class="row-between pr-heading">
-        <h2>合并请求与分析记录</h2>
-        <button v-if="mayAnalyze" type="button" class="btn btn-primary" @click="startDraft()">新建分析</button>
+        <h2 class="icon-label"><UiIcon name="git-pull-request" :size="21" />合并请求与分析记录</h2>
+        <button v-if="mayAnalyze" type="button" class="btn btn-primary" @click="startDraft()"><UiIcon name="plus" />新建分析</button>
       </header>
       <section class="pr-inbox" aria-label="分析任务列表">
         <div class="pr-inbox-heading row-gap">
@@ -646,25 +650,27 @@ async function noteRisk(point: Risk, index: number) {
     </template>
 
     <template v-else-if="screen === 'create' && mayAnalyze">
-      <button type="button" class="pr-back" :disabled="saving" @click="navigate('list', null)">← 返回合并请求</button>
+      <button type="button" class="pr-back" :disabled="saving" @click="navigate('list', null)"><UiIcon name="arrow-left" />返回合并请求</button>
       <header class="pr-heading"><h2>新建分析</h2></header>
       <form class="pr-form stack-md" @submit.prevent="createAnalysis">
         <nav class="pr-tabs" aria-label="分析类型">
           <button v-for="(label, mode) in modes" :key="mode" type="button" :aria-pressed="draftType === mode"
-            :disabled="saving || fetching" @click="changeMode(mode)">{{ label }}</button>
+            :disabled="saving || fetching" @click="changeMode(mode)">
+            <UiIcon :name="mode === 'pull_request' ? 'git-pull-request' : mode === 'commit_compare' ? 'diff' : 'sparkles'" />{{ label }}
+          </button>
         </nav>
         <template v-if="draftType === 'pull_request'">
           <p class="muted">选择合入目标和待审代码。报告将记录两个分支的顶端提交及共同祖先。</p>
           <p v-if="refsData?.has_origin === false" class="muted">当前仓库未配置远端 origin，可选择本地版本。</p>
           <div v-else-if="canFetch" class="row-gap">
-            <button type="button" class="btn btn-sm" :disabled="saving || fetching" @click="fetchOrigin">{{ fetching ? '正在同步…' : '同步远端分支' }}</button>
+            <button type="button" class="btn btn-sm" :disabled="saving || fetching" @click="fetchOrigin"><UiIcon name="refresh" />{{ fetching ? '正在同步…' : '同步远端分支' }}</button>
             <span class="muted" role="status">{{ fetchNote || '已推送到 origin 的提交可以在这里同步。' }}</span>
           </div>
         </template>
         <template v-else>
           <div class="row-between">
             <p class="muted">从列表选择版本，或粘贴完整或短 SHA。报告会固定到选定的提交。</p>
-            <button v-if="draftType === 'commit_compare'" type="button" class="btn btn-sm" :disabled="saving" @click="previewWorktree">工作区预审（HEAD → WORKTREE）</button>
+            <button v-if="draftType === 'commit_compare'" type="button" class="btn btn-sm" :disabled="saving" @click="previewWorktree">工作区预审（HEAD <UiIcon name="arrow-right" :size="14" /> WORKTREE）</button>
           </div>
           <p v-if="worktree" class="pr-meta">对比最新提交 <code>HEAD</code> 与当前工作区快照 <code>WORKTREE</code>，包含未提交的改动。</p>
         </template>
@@ -722,9 +728,9 @@ async function noteRisk(point: Risk, index: number) {
     </template>
 
     <template v-else>
-      <button type="button" class="pr-back" :disabled="saving" @click="navigate('list', null)">← 返回合并请求</button>
+      <button type="button" class="pr-back" :disabled="saving" @click="navigate('list', null)"><UiIcon name="arrow-left" />返回合并请求</button>
       <p v-if="loading" class="muted" role="status">正在加载…</p>
-      <button v-if="!loading && !current && selectedId != null" type="button" class="btn btn-sm" @click="openAnalysis(selectedId)">重新加载</button>
+      <button v-if="!loading && !current && selectedId != null" type="button" class="btn btn-sm" @click="openAnalysis(selectedId)"><UiIcon name="refresh" />重新加载</button>
       <template v-if="current">
         <header class="pr-heading pr-detail-heading">
           <div class="row-between">
@@ -742,19 +748,20 @@ async function noteRisk(point: Risk, index: number) {
             </div>
           </div>
           <div class="pr-meta">
-            <code>{{ refLabel(isPr ? current.head_ref : current.base_ref) }}</code> →
+            <code>{{ refLabel(isPr ? current.head_ref : current.base_ref) }}</code>
+            <UiIcon name="arrow-right" />
             <code>{{ refLabel(isPr ? current.base_ref : current.head_ref) }}</code>
           </div>
           <p v-if="current.task_type !== 'ai_change' && current.user_prompt" class="pr-description">{{ current.user_prompt }}</p>
           <div class="row-gap">
             <button v-for="(label, format) in formats" :key="format" type="button" class="btn btn-sm"
-              :disabled="!!exporting" @click="download(format)">{{ exporting === format ? '正在导出…' : '导出 ' + label }}</button>
+              :disabled="!!exporting" @click="download(format)"><UiIcon name="download" />{{ exporting === format ? '正在导出…' : '导出 ' + label }}</button>
             <button v-if="mayAnalyze" type="button" class="btn btn-sm" :disabled="retrying || saving || explaining"
-              @click="retryAnalysis">{{ retrying ? '正在重新分析…' : '基于此任务重新分析（重试）' }}</button>
+              @click="retryAnalysis"><UiIcon name="refresh" />{{ retrying ? '正在重新分析…' : '基于此任务重新分析（重试）' }}</button>
             <button v-if="mayAnalyze && current.status !== 'failed'" type="button" class="btn btn-sm"
-              :disabled="!llmConfigured || explaining || frozen || saving || retrying" @click="explainWithAi">{{ explaining ? '正在生成解读…' : 'AI 解读' }}</button>
-            <button type="button" class="btn btn-sm" @click="inspectTask">任务批注</button>
-            <button v-if="mayReview" type="button" class="btn btn-primary btn-sm pr-review-action" @click="tab = 'reviews'; reviewing = true">审阅签署</button>
+              :disabled="!llmConfigured || explaining || frozen || saving || retrying" @click="explainWithAi"><UiIcon name="sparkles" />{{ explaining ? '正在生成解读…' : 'AI 解读' }}</button>
+            <button type="button" class="btn btn-sm" @click="inspectTask"><UiIcon name="message" />任务批注</button>
+            <button v-if="mayReview" type="button" class="btn btn-primary btn-sm pr-review-action" @click="tab = 'reviews'; reviewing = true"><UiIcon name="shield-check" />审阅签署</button>
           </div>
           <p v-if="frozen && mayAnalyze" class="muted">报告已审核冻结，请点击重新分析生成新任务</p>
           <p v-else-if="mayAnalyze && !llmConfigured && current.status !== 'failed'" class="muted">请联系系统管理员配置 AI</p>
@@ -787,17 +794,17 @@ async function noteRisk(point: Risk, index: number) {
           <span v-if="current.llm_meta.droppedAnchorsCount != null">已过滤 {{ current.llm_meta.droppedAnchorsCount }} 个锚点</span>
         </div>
         <nav class="pr-tabs" aria-label="变更详情">
-          <button type="button" :aria-pressed="tab === 'impact'" @click="tab = 'impact'">影响与总览</button>
-          <button type="button" :aria-pressed="tab === 'flows'" @click="tab = 'flows'">前后流程图 Diff</button>
-          <button type="button" :aria-pressed="tab === 'checks'" @click="tab = 'checks'">检查与覆盖率</button>
-          <button type="button" :aria-pressed="tab === 'files'" @click="tab = 'files'">文件差异 <span>{{ files.length }}</span></button>
-          <button type="button" :aria-pressed="tab === 'reviews'" @click="tab = 'reviews'; reviewing = mayReview">审核与测试 <span>{{ current.reviews?.length || 0 }}</span></button>
+          <button type="button" :aria-pressed="tab === 'impact'" @click="tab = 'impact'"><UiIcon name="layers" />影响与总览</button>
+          <button type="button" :aria-pressed="tab === 'flows'" @click="tab = 'flows'"><UiIcon name="workflow" />前后流程图 Diff</button>
+          <button type="button" :aria-pressed="tab === 'checks'" @click="tab = 'checks'"><UiIcon name="shield-check" />检查与覆盖率</button>
+          <button type="button" :aria-pressed="tab === 'files'" @click="tab = 'files'"><UiIcon name="diff" />文件差异 <span>{{ files.length }}</span></button>
+          <button type="button" :aria-pressed="tab === 'reviews'" @click="tab = 'reviews'; reviewing = mayReview"><UiIcon name="users" />审核与测试 <span>{{ current.reviews?.length || 0 }}</span></button>
         </nav>
 
         <section v-if="tab === 'impact'" class="pr-section stack-md">
           <div class="row-between">
             <h3>{{ summary?.headline || current.headline || '暂无摘要' }}</h3>
-            <button v-if="isPr && current.status !== 'failed'" type="button" class="btn btn-sm" @click="emit('openArchitecture', current)">在整体架构中查看</button>
+            <button v-if="isPr && current.status !== 'failed'" type="button" class="btn btn-sm" @click="emit('openArchitecture', current)"><UiIcon name="layers" />在整体架构中查看</button>
           </div>
           <p v-if="summary" class="muted">{{ summary.mode === 'llm' ? 'AI 解读' : '启发式摘要' }}</p>
           <p class="pr-description">{{ summary?.beforeVsAfter }}</p>
@@ -894,7 +901,7 @@ async function noteRisk(point: Risk, index: number) {
         <section v-else-if="tab === 'checks'" class="pr-section stack-sm">
           <div class="row-between">
             <span class="muted">检查结果与当前报告的固定版本对应。</span>
-            <button class="btn btn-sm" type="button" :disabled="checksLoading || importing" @click="loadChecks">{{ checksLoading ? '刷新中…' : '刷新检查' }}</button>
+            <button class="btn btn-sm" type="button" :disabled="checksLoading || importing" @click="loadChecks"><UiIcon name="refresh" />{{ checksLoading ? '刷新中…' : '刷新检查' }}</button>
           </div>
           <p v-if="checksError" role="alert" class="alert-bar err">{{ checksError }}</p>
           <ChecksView v-if="checks || !checksError" :key="current.id" :checks="checks" :loading="checksLoading" :task-status="current.status"
@@ -905,21 +912,22 @@ async function noteRisk(point: Risk, index: number) {
         <section v-else-if="tab === 'files'" class="pr-section stack-md">
           <p class="pr-meta">
             <span>{{ isPr ? '共同祖先' : '基准' }} <code :title="current.base_sha">{{ current.base_sha?.slice(0, 7) || '未记录' }}</code></span>
-            <span>→</span>
+            <UiIcon name="arrow-right" />
             <span>待审版本 <code :title="current.head_sha">{{ current.head_sha === 'WORKTREE' ? 'WORKTREE' : current.head_sha?.slice(0, 7) || '未记录' }}</code></span>
           </p>
           <p v-if="!files.length" class="muted">此版本没有可显示的文件差异。</p>
           <details v-for="file in files" :key="file.path" class="pr-diff" :open="expandedFile === file.path">
             <summary>
-              <span class="pr-file-path"><span v-if="file.oldPath && file.oldPath !== file.path">{{ file.oldPath }} → </span>{{ file.path }}</span>
+              <UiIcon name="chevron-right" class="file-chevron" />
+              <span class="pr-file-path"><span v-if="file.oldPath && file.oldPath !== file.path">{{ file.oldPath }} <UiIcon name="arrow-right" :size="13" /> </span>{{ file.path }}</span>
               <span class="badge">{{ fileLabel[file.status] }}</span>
               <span class="pr-additions">+{{ file.additions }}</span>
               <span class="pr-deletions">−{{ file.deletions }}</span>
             </summary>
             <div class="pr-diff-tools">
-              <button v-if="!file.binary && file.status !== 'added' && file.status !== 'untracked'" type="button" class="btn btn-sm" @click="openFile(file, 'base')">查看旧版源码</button>
-              <button v-if="!file.binary && file.status !== 'deleted'" type="button" class="btn btn-sm" @click="openFile(file, 'head')">查看新版源码</button>
-              <button type="button" class="btn btn-sm" @click="inspectDiff(file)">{{ mayManageNotes ? '批注此文件' : '查看文件批注' }}</button>
+              <button v-if="!file.binary && file.status !== 'added' && file.status !== 'untracked'" type="button" class="btn btn-sm" @click="openFile(file, 'base')"><UiIcon name="file-code" />查看旧版源码</button>
+              <button v-if="!file.binary && file.status !== 'deleted'" type="button" class="btn btn-sm" @click="openFile(file, 'head')"><UiIcon name="file-code" />查看新版源码</button>
+              <button type="button" class="btn btn-sm" @click="inspectDiff(file)"><UiIcon name="message" />{{ mayManageNotes ? '批注此文件' : '查看文件批注' }}</button>
               <span v-if="file.binary" class="muted">二进制文件</span>
               <span v-else-if="file.diffTruncated" class="muted">差异过长，仅显示部分内容。</span>
               <span v-else-if="!file.diff" class="muted">没有可显示的文本差异。</span>
@@ -927,7 +935,7 @@ async function noteRisk(point: Risk, index: number) {
             <div v-if="file.diff" class="pr-diff-scroll">
               <div v-for="(row, index) in diffRows(file.diff)" :key="index" class="diff-line" :class="row.kind">
                 <button v-if="mayManageNotes && row.line" type="button" class="line-add" :aria-label="`标注${row.side === 'base' ? '旧版' : '新版'}第 ${row.line} 行`"
-                  @click="inspectDiff(file, row.side, row.line)">+</button>{{ row.text }}
+                  @click="inspectDiff(file, row.side, row.line)"><UiIcon name="plus" :size="12" /></button>{{ row.text }}
               </div>
             </div>
           </details>
@@ -959,8 +967,8 @@ async function noteRisk(point: Risk, index: number) {
               <textarea v-model="reviewForm.test_notes" name="testNotes" rows="3" maxlength="4000" required :disabled="saving" :placeholder="testNotes[reviewForm.test_status][1]"></textarea>
             </label>
             <div class="pr-form-actions row-gap">
-              <button type="button" class="btn" :disabled="saving" @click="resetReview">取消</button>
-              <button type="submit" class="btn btn-primary" :disabled="saving || explaining || !reviewFormValid">{{ saving ? '正在提交…' : '提交审阅' }}</button>
+              <button type="button" class="btn" :disabled="saving" @click="resetReview"><UiIcon name="close" />取消</button>
+              <button type="submit" class="btn btn-primary" :disabled="saving || explaining || !reviewFormValid"><UiIcon name="shield-check" />{{ saving ? '正在提交…' : '提交审阅' }}</button>
             </div>
           </form>
           <p v-if="!current.reviews?.length" class="muted">暂无审阅记录</p>
@@ -1006,6 +1014,7 @@ async function noteRisk(point: Risk, index: number) {
 .pr-form label.check-inline { display: flex; flex-direction: row; align-items: center; }
 .pr-form .check-inline input { width: auto; }
 .pr-form-refs > *, .pr-form :is(input, textarea, select) { min-width: 0; }
+.pr-tabs > button, .pr-back { display: inline-flex; align-items: center; gap: 5px; }
 .pr-back { width: fit-content; padding: 0; border: 0; background: none; color: var(--accent); font: inherit; cursor: pointer; }
 .pr-back:disabled { color: var(--muted); cursor: wait; }
 .pr-form { width: min(100%, 760px); }
@@ -1032,8 +1041,7 @@ async function noteRisk(point: Risk, index: number) {
 .pr-view .code-chip { max-width: 100%; overflow-wrap: anywhere; text-align: left; }
 .pr-diff { border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
 .pr-diff > summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 8px 12px; background: var(--subtle); cursor: pointer; }
-.pr-diff > summary::before { content: '▸'; }
-.pr-diff[open] > summary::before { content: '▾'; }
+.pr-diff[open] > summary .file-chevron { transform: rotate(90deg); }
 .pr-file-path { flex: 1 1 60%; overflow-wrap: anywhere; font: .88rem var(--mono); }
 .pr-additions { color: var(--green-fg); }
 .pr-deletions { color: var(--red-fg); }
