@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { api, type Commit, type DrawerFocus, type MaintenanceNote, type RepoRefs, type Source, type Tree } from '../api'
 import MarkdownPreview from './MarkdownPreview.vue'
 import HtmlFilePreview from './HtmlFilePreview.vue'
@@ -24,6 +24,7 @@ const emit = defineEmits<{
   openCommits: []
   error: [err: unknown]
   inspect: [focus: DrawerFocus]
+  revisionChanged: [revision: string]
 }>()
 
 const activeRef = ref(props.initialRef || props.refs?.current_branch || 'HEAD')
@@ -43,6 +44,8 @@ const activeHighlight = ref<[number, number] | null>(props.highlightRange || nul
 const sourcePanel = ref<HTMLElement | null>(null)
 let treeRequest = 0
 let fileRequest = 0
+let readmeRequest = 0
+onBeforeUnmount(() => { treeRequest++; fileRequest++; readmeRequest++ })
 
 function closeFile() {
   fileRequest += 1
@@ -55,33 +58,35 @@ function closeFile() {
 
 async function loadTree(refName: string, openFilePath?: string, range?: [number, number] | null) {
   const request = ++treeRequest
+  readmeRequest++
   closeFile()
   busy.value = true
   treeData.value = null
   const projectId = props.projectId
   try {
     activeRef.value = refName
+    emit('revisionChanged', refName)
     readmeSource.value = null
     const t = await api<Tree>(`/projects/${projectId}/files?revision=${encodeURIComponent(refName)}&limit=3500`)
     if (request !== treeRequest || projectId !== props.projectId || refName !== activeRef.value) return
     treeData.value = t
+    busy.value = false
+    if (t.revision && t.revision !== refName) emit('revisionChanged', t.revision)
     if (openFilePath) {
       const idx = openFilePath.lastIndexOf('/')
       currentDir.value = idx > 0 ? openFilePath.slice(0, idx) : ''
-      await openFile(openFilePath, range || null)
+      void openFile(openFilePath, range || null)
     } else {
-      await loadReadme(t)
+      void loadReadme(t)
     }
   } catch (err) {
-    if (request === treeRequest) emit('error', err)
-  } finally {
-    if (request === treeRequest) busy.value = false
+    if (request === treeRequest) { busy.value = false; emit('error', err) }
   }
 }
 
 async function loadReadme(t: Tree) {
+  const request = ++readmeRequest
   const dir = currentDir.value
-  const refName = activeRef.value
   const prefix = dir ? `${dir}/` : ''
   const readme = t.files.find(f => f.path.startsWith(prefix) && /^readme\.md$/i.test(f.path.slice(prefix.length)))
   readmeSource.value = null
@@ -90,7 +95,7 @@ async function loadReadme(t: Tree) {
     const response = await api<Source>(
       `/projects/${props.projectId}/source?revision=${encodeURIComponent(t.revision)}&file=${encodeURIComponent(readme.path)}`,
     )
-    if (dir === currentDir.value && refName === activeRef.value && t === treeData.value) readmeSource.value = response
+    if (request === readmeRequest) readmeSource.value = response
   } catch {
     // The directory tree is still available when its README cannot be read.
   }
@@ -119,7 +124,7 @@ async function openFile(path: string, range: [number, number] | null = null) {
     sourcePreview.value = !range && isHtml(path)
     if (range) {
       await nextTick()
-      sourcePanel.value?.querySelector('.highlighted')?.scrollIntoView?.({ block: 'center' })
+      if (request === fileRequest) sourcePanel.value?.querySelector('.highlighted')?.scrollIntoView?.({ block: 'center' })
     }
   } catch (err) {
     if (request === fileRequest) emit('error', err)
@@ -287,6 +292,7 @@ async function copyCode() {
 
 <template>
   <div class="stack-md">
+    <p v-if="treeData?.truncated" class="alert-bar" role="status">文件树已截断，仅展示部分文件。请使用路径筛选定位已加载的文件。</p>
     <div class="code-toolbar">
       <div class="toolbar-left">
         <div class="ref-select-wrap">
@@ -385,10 +391,10 @@ async function copyCode() {
           </div>
         </div>
 
-        <div v-if="currentDir && !filterText" class="tree-row up-row" @click="enterDir(currentDir.includes('/') ? currentDir.slice(0, currentDir.lastIndexOf('/')) : '')">
+        <button v-if="currentDir && !filterText" type="button" class="tree-row up-row" @click="enterDir(currentDir.includes('/') ? currentDir.slice(0, currentDir.lastIndexOf('/')) : '')">
           <span class="tree-icon">..</span>
           <span class="tree-name">返回上级</span>
-        </div>
+        </button>
 
         <div v-if="busy && !entries.length" class="empty-box">读取目录中…</div>
         <div v-else-if="!entries.length" class="empty-box">未找到匹配文件</div>

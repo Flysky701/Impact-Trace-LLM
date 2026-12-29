@@ -6,6 +6,19 @@ export interface TopologyCrumb { id: string; label: string; moduleId?: string; s
 <script setup lang="ts">
 import { Graph, layout } from '@dagrejs/dagre'
 import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
+import type { Anchor, TopoEdge } from '../api'
+
+type CanvasEdge = Omit<TopoEdge, 'weight'> & { weight?: number; label?: string }
+const kinds: Record<string, string> = { import: '导入', call: '调用', build: '构建', foreignKey: '外键' }
+function edgeLabel(edge: CanvasEdge) {
+  if (edge.kind === 'foreignKey') {
+    const columns = [edge.childColumns?.join('、'), edge.parentColumns?.join('、')].filter(Boolean).join(' → ')
+    return columns ? '外键 · ' + columns : '外键'
+  }
+  const kind = kinds[edge.kind ?? '']
+  if (!kind && edge.label) return edge.label
+  return (kind || '依赖') + (edge.weight == null ? '' : ' ×' + edge.weight)
+}
 
 const props = withDefaults(defineProps<{
   nodes: {
@@ -14,7 +27,7 @@ const props = withDefaults(defineProps<{
     tone?: TopologyTone;
     fields?: { name: string; type: string; primary?: boolean }[];
   }[]
-  edges: { from: string; to: string; label?: string; weight?: number }[]
+  edges: CanvasEdge[]
   selectedId?: string
   initialDirection?: 'LR' | 'TB'
   emptyText?: string
@@ -24,6 +37,7 @@ const props = withDefaults(defineProps<{
 }>(), { initialDirection: 'LR', emptyText: '当前层级没有可展示的关系。' })
 const emit = defineEmits<{
   select: [id: string]; drillDown: [id: string]; goUp: []; goRoot: []; navigateCrumb: [crumb: TopologyCrumb]
+  openSource: [anchor: Anchor]
 }>()
 
 type Point = { x: number; y: number }
@@ -52,12 +66,14 @@ function curve(points: Point[]) {
 
 const rawEdges = computed(() => {
   const ids = new Set(props.nodes.map(node => node.id))
-  const edges = new Map<string, { id: string; from: string; to: string; labels: Set<string>; weight: number }>()
+  type Link = { id: string; from: string; to: string; labels: Set<string>; weight: number; anchor?: Anchor }
+  const edges = new Map<string, Link>()
   for (const edge of props.edges) {
     if (!ids.has(edge.from) || !ids.has(edge.to)) continue
-    const key = JSON.stringify([edge.from, edge.to])
-    const merged = edges.get(key) ?? { id: key, from: edge.from, to: edge.to, labels: new Set<string>(), weight: 0 }
-    if (edge.label) merged.labels.add(edge.label)
+    const key = JSON.stringify([edge.from, edge.to, edge.kind])
+    const merged: Link = edges.get(key) ?? { id: key, from: edge.from, to: edge.to, labels: new Set<string>(), weight: 0 }
+    merged.labels.add(edgeLabel(edge))
+    merged.anchor ??= edge.anchors?.[0]
     merged.weight += edge.weight ?? 1
     edges.set(key, merged)
   }
@@ -99,7 +115,7 @@ function directRoute(source: { x: number; y: number; height: number }, target: {
 }
 
 const graph = computed(() => {
-  const g = new Graph().setGraph({
+  const g = new Graph({ multigraph: true }).setGraph({
     rankdir: direction.value, ranksep: 48, nodesep: 20, marginx: 20, marginy: 20, acyclicer: 'greedy',
   })
   for (const node of props.nodes) {
@@ -111,8 +127,9 @@ const graph = computed(() => {
   const layoutIds = new Set(prune ? rawEdges.value.filter(edge => backbone.value.has(edge.id)).map(edge => edge.id) : rawEdges.value.map(edge => edge.id))
   for (const edge of rawEdges.value) {
     if (!layoutIds.has(edge.id)) continue
-    const labelSize = !dense.value && edge.labels.size ? { width: 64, height: 18, labelpos: 'c' } : {}
-    g.setEdge(edge.from, edge.to, { ...labelSize, weight: edge.weight })
+    const width = Math.max(64, [...edge.labels].join(' · ').length * 8)
+    const labelSize = !dense.value ? { width, height: 18, labelpos: 'c' } : {}
+    g.setEdge(edge.from, edge.to, { ...labelSize, weight: edge.weight }, edge.id)
   }
   if (props.nodes.length) layout(g)
   return {
@@ -120,18 +137,18 @@ const graph = computed(() => {
     nodes: props.nodes.map(node => ({ ...node, ...g.node(node.id) })),
     edges: rawEdges.value.map(edge => {
       if (layoutIds.has(edge.id)) {
-        const route = g.edge(edge.from, edge.to)
+        const route = g.edge(edge.from, edge.to, edge.id)
         const points: Point[] = route.points
         const middle = (points.length - 1) / 2
         const a = points[Math.floor(middle)], b = points[Math.ceil(middle)]
         return {
-          id: edge.id, from: edge.from, to: edge.to, path: curve(points), label: [...edge.labels].join(' · '),
+          id: edge.id, from: edge.from, to: edge.to, anchor: edge.anchor, path: curve(points), label: [...edge.labels].join(' · '),
           x: route.x ?? (a.x + b.x) / 2, y: route.y ?? (a.y + b.y) / 2,
         }
       }
       const route = directRoute(g.node(edge.from), g.node(edge.to))
       return {
-        id: edge.id, from: edge.from, to: edge.to, path: route.path, label: [...edge.labels].join(' · '),
+        id: edge.id, from: edge.from, to: edge.to, anchor: edge.anchor, path: route.path, label: [...edge.labels].join(' · '),
         x: route.x, y: route.y,
       }
     }),
@@ -272,8 +289,14 @@ function preventDragClick(event: MouseEvent) {
         </defs>
         <g class="topology-content" :transform="`translate(${camera.x} ${camera.y}) scale(${camera.scale})`">
           <g v-for="edge in visibleEdges" :key="edge.id" class="topology-edge" :class="{ 'edge-active': edge.active, 'edge-muted': edge.muted }"
-            :data-from="edge.from" :data-to="edge.to" aria-hidden="true">
+            :data-from="edge.from" :data-to="edge.to" :aria-hidden="edge.anchor ? undefined : true"
+            :role="edge.anchor ? 'button' : undefined" :tabindex="edge.anchor ? 0 : undefined"
+            :aria-label="edge.anchor && `查看${edge.label}源码 ${edge.anchor.path}:L${edge.anchor.line}`"
+            @click="edge.anchor && emit('openSource', edge.anchor)"
+            @keydown.enter.prevent="edge.anchor && emit('openSource', edge.anchor)"
+            @keydown.space.prevent="edge.anchor && emit('openSource', edge.anchor)">
             <path :d="edge.path" :marker-end="`url(#${markerId}${edge.active ? '-active' : ''})`" />
+            <path v-if="edge.anchor" :d="edge.path" class="edge-hit" />
             <text v-if="edge.label" :x="edge.x" :y="edge.y" dy="-.42em" text-anchor="middle">{{ edge.label }}</text>
           </g>
           <foreignObject v-for="node in graph.nodes" :key="node.id"
@@ -335,6 +358,11 @@ function preventDragClick(event: MouseEvent) {
 .topology-edge.edge-active path { stroke: var(--edge-active); stroke-width: 2.2; }
 .topology-edge.edge-active text { fill: var(--primary); font-weight: 650; }
 .topology-edge.edge-muted { opacity: .16; }
+.topology-edge[role="button"] { cursor: pointer; }
+.topology-edge[role="button"]:is(:hover, :focus-visible) { opacity: 1; }
+.topology-edge[role="button"]:is(:hover, :focus-visible) path { stroke: var(--accent); }
+.topology-edge .edge-hit { opacity: 0; pointer-events: stroke; stroke-width: 20px; vector-effect: non-scaling-stroke; }
+.topology-edge.edge-active .edge-hit { stroke-width: 20px; }
 .topology-node { overflow: visible; }
 .topology-card {
   height: 100%; padding: 9px 12px; overflow: hidden; border: 1px solid var(--tone-border, var(--border)); border-inline-start: 4px solid var(--card-stripe, var(--border-strong));
@@ -360,4 +388,10 @@ function preventDragClick(event: MouseEvent) {
 .topology-fields li { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; font-size: 11px; line-height: 20px; border-top: 1px solid var(--border-soft); }
 .topology-fields code { justify-self: end; max-width: 100%; color: var(--muted); }
 .topology-drill { margin-top: 5px; }
+@media (max-width: 680px), (max-height: 540px) {
+  .topology-svg { height: clamp(240px, 58dvh, 520px); }
+  .topology-controls, .topology-tools, .topology-tool-group { flex-wrap: wrap; gap: 5px; }
+  .topology-navigation, .topology-tools { max-width: 100%; overflow-x: auto; }
+  .topology-controls button { min-height: 34px; }
+}
 </style>

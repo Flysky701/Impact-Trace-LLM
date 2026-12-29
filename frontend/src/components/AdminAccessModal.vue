@@ -16,7 +16,7 @@ const available = computed(() => assignable.value.filter(user => !members.value.
 const assignment = reactive({ user_id: 0, access_level: 'collaborator' as ProjectMemberAccess })
 const newUser = reactive({ username: '', password: '', role: 'user' as 'user' | 'admin' })
 const editing = ref<number | null>(null)
-const change = reactive({ role: '' as '' | 'admin' | 'user', password: '' })
+const change = reactive({ role: '' as '' | User['role'], password: '' })
 const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
@@ -193,8 +193,7 @@ function updateUser(user: AdminUserItem) {
                 <label>全局身份
                   <select v-model="change.role" name="editUserRole" :disabled="saving">
                     <option value="">保留当前身份</option>
-                    <option value="user">普通用户</option>
-                    <option value="admin">系统管理员</option>
+                    <option v-for="(label, role) in roleLabels" :key="role" :value="role">{{ label }}</option>
                   </select>
                 </label>
                 <label>重置密码

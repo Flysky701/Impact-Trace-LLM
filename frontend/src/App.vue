@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, provide, ref } from 'vue'
 import {
-  api, ApiError,
+  api, ApiError, setUnauthorizedHandler,
   type AiStatus, type AnalysisDetail, type AnalysisSummary, type Anchor, type AppConfig, type DrawerFocus,
   type GitStatus, type History, type LlmSettings, type MaintenanceNote, type Project,
   type ProjectMemberItem, type ProjectSetup, type RepoRefs, type User,
@@ -55,6 +55,8 @@ const selected = computed(() => projects.value.find(project => project.id === pr
 const activeTab = ref<Tab>('overview')
 const gitPane = ref<'changes' | 'commits'>('changes')
 const taskId = ref<number | null>(null)
+const reviewRevision = ref('')
+const codeRevision = ref('')
 const presetCompare = ref<ComparePreset | null>(null)
 const architectureTask = ref<AnalysisDetail | null>(null)
 const returningToReview = ref(false)
@@ -75,7 +77,10 @@ const name = ref('')
 const repositoryPath = ref('')
 const description = ref('')
 const ownerId = ref<number | null>(null)
+const reviewerId = ref<number | null>(null)
 const candidates = ref<User[]>([])
+const reviewers = computed(() => candidates.value.filter(person => person.role === 'reviewer'))
+const owners = computed(() => candidates.value.filter(person => person.role !== 'reviewer'))
 const serverRoots = ref<string[]>([])
 
 let session = 0
@@ -83,17 +88,20 @@ let workspace = 0
 let historyRequest = 0
 let notesRequest = 0
 let projectsRequest = 0
+let analysesRequest = 0
 const isAdmin = computed(() => user.value?.role === 'admin')
-const isMaintainer = computed(() => isAdmin.value || selected.value?.my_access === 'maintainer')
-const canWrite = computed(() => {
+const isReviewer = computed(() => user.value?.role === 'reviewer')
+const isMaintainer = computed(() => isAdmin.value || !isReviewer.value && selected.value?.my_access === 'maintainer')
+const canContribute = computed(() => {
   if (!user.value || !selected.value) return false
   const access = selected.value.my_access
-  return isAdmin.value || access === 'maintainer' || access === 'collaborator' || access === undefined
+  return isAdmin.value || access === 'maintainer' || access === 'collaborator'
 })
-const canWriteGit = computed(() => canWrite.value && (user.value?.role !== 'reviewer' || isMaintainer.value))
-const canCreate = computed(() => config.value?.can_create_projects || isAdmin.value)
-const canEdit = computed(() => isAdmin.value || !isServer.value && isMaintainer.value)
-const canConfigureAi = computed(() => isAdmin.value || aiStatus.value?.can_configure)
+const canWrite = computed(() => canContribute.value && !isReviewer.value)
+const canReview = computed(() => canContribute.value && user.value?.role !== 'developer')
+const canCreate = computed(() => !isReviewer.value && (config.value?.can_create_projects || isAdmin.value))
+const canEdit = computed(() => isAdmin.value || !isReviewer.value && (isMaintainer.value || selected.value?.owner_id === user.value?.id))
+const canConfigureAi = computed(() => !isReviewer.value && (isAdmin.value || aiStatus.value?.can_configure))
 const isServer = computed(() => config.value?.mode ? config.value.mode === 'server' : !accounts.value.length && !config.value?.can_create_projects)
 const contributorCount = computed(() => members.value?.filter(member => member.access_level !== 'viewer').length ?? selected.value?.member_count)
 const pullCount = computed(() => analyses.value.filter(item => item.task_type === 'pull_request' && item.latest_verdict !== 'approved').length)
@@ -105,6 +113,7 @@ function resetWorkspace() {
   refs.value = null; gitStatus.value = null; history.value = null; offset.value = 0
   analyses.value = []; notes.value = []; members.value = null; drawerFocus.value = null
   codeTarget.value = null; taskId.value = null; presetCompare.value = null
+  reviewRevision.value = ''; codeRevision.value = ''
   architectureTask.value = null; returningToReview.value = false; gitPane.value = 'changes'
   editingProject.value = false
 }
@@ -117,8 +126,15 @@ function clearSession() {
   showForm.value = false; candidates.value = []; serverRoots.value = []; password.value = ''
 }
 
+function expireSession() {
+  if (!user.value) return
+  clearSession()
+  writeRoute('', true)
+  error.value = '会话已过期，请重新登录。'
+}
+
 function failure(cause: unknown) {
-  if (cause instanceof ApiError && cause.status === 401) clearSession()
+  if (cause instanceof ApiError && cause.status === 401) expireSession()
   error.value = cause instanceof Error ? cause.message : '操作失败，请重试。'
 }
 
@@ -202,14 +218,16 @@ function saveAiSettings(settings: LlmSettings) {
   aiStatus.value = { ...aiStatus.value, configured: settings.configured, model: settings.model }
 }
 
-async function loadServerProjectForm() {
-  if (!isServer.value) return
+async function loadProjectForm(edit: boolean) {
   const token = session
   try {
-    const [setup, users] = await Promise.all([api<ProjectSetup>('/admin/project-setup'), api<User[]>('/users/assignable')])
+    const [setup, users] = await Promise.all([
+      isServer.value && !edit ? api<ProjectSetup>('/admin/project-setup') : null,
+      api<User[]>('/users/assignable'),
+    ])
     if (token !== session) return
-    serverRoots.value = setup.repository_roots
-    candidates.value = users.filter(person => person.role !== 'reviewer')
+    if (setup) serverRoots.value = setup.repository_roots
+    candidates.value = users
   } catch (cause) { if (token === session) failure(cause) }
 }
 
@@ -218,7 +236,8 @@ function toggleCreate() {
   if (!showForm.value) return
   editingProject.value = false
   name.value = ''; repositoryPath.value = ''; description.value = ''; ownerId.value = null
-  void loadServerProjectForm()
+  reviewerId.value = null
+  void loadProjectForm(false)
 }
 
 function toggleEdit() {
@@ -226,6 +245,8 @@ function toggleEdit() {
   editingProject.value = !editingProject.value
   showForm.value = false
   name.value = selected.value.name; description.value = selected.value.description
+  reviewerId.value = selected.value.reviewer_id
+  if (editingProject.value) void loadProjectForm(true)
 }
 
 async function saveProject(edit: boolean) {
@@ -234,7 +255,7 @@ async function saveProject(edit: boolean) {
   loading.value = true; error.value = ''
   const token = session
   try {
-    const fields = { name: name.value.trim(), description: description.value.trim() }
+    const fields = { name: name.value.trim(), description: description.value.trim(), reviewer_id: reviewerId.value }
     const project = edit
       ? await api<Project>(`/projects/${projectId.value}`, 'PATCH', fields)
       : await api<Project>('/projects', 'POST', {
@@ -244,6 +265,7 @@ async function saveProject(edit: boolean) {
     projects.value = [project, ...projects.value.filter(item => item.id !== project.id)]
     showForm.value = false; editingProject.value = false
     if (!edit) openProject(project.id)
+    else void refreshMembers()
   } catch (cause) { if (token === session) failure(cause) }
   finally { loading.value = false }
 }
@@ -297,12 +319,18 @@ async function refreshNotes() {
   } catch (cause) { if (token === workspace && request === notesRequest) failure(cause) }
 }
 
-async function refreshAnalyses() {
+async function refreshAnalyses(updated?: AnalysisSummary) {
   const token = workspace
+  const request = ++analysesRequest
+  if (updated) {
+    const index = analyses.value.findIndex(item => item.id === updated.id)
+    if (index === -1) analyses.value.unshift(updated)
+    else analyses.value[index] = updated
+  }
   try {
     const next = await api<AnalysisSummary[]>(`/projects/${projectId.value}/analyses`)
-    if (token === workspace) analyses.value = next
-  } catch (cause) { if (token === workspace) failure(cause) }
+    if (token === workspace && request === analysesRequest) analyses.value = next
+  } catch (cause) { if (token === workspace && request === analysesRequest) failure(cause) }
 }
 
 async function loadHistory() {
@@ -340,6 +368,7 @@ function pullRoute() {
 }
 
 function selectTask(id: number | null) {
+  reviewRevision.value = ''
   taskId.value = id
   drawerFocus.value = null
   writeRoute(pullRoute())
@@ -380,6 +409,7 @@ function applyHistoryRoute() {
   const task = Number(route[2]) || null
   if (projectId.value !== id) openProject(id, 'review', task)
   else {
+    if (taskId.value !== task) reviewRevision.value = ''
     activeTab.value = 'review'; taskId.value = task
     architectureTask.value = null; returningToReview.value = false; drawerFocus.value = null; presetCompare.value = null
   }
@@ -411,16 +441,28 @@ function openSource(path: string, revision: string) {
 
 function openDraft(base: string, head: string, title: string, taskType: ComparePreset['taskType'] = 'pull_request') {
   navigate('review')
-  const target = taskType === 'pull_request'
-    ? refs.value?.branches.find(branch => ['main', 'master'].includes(branch.name) && !branch.current && branch.sha !== head)?.name
-    : undefined
-  presetCompare.value = { base: target || base, head, title, taskType }
+  presetCompare.value = { base, head, title, taskType }
+}
+
+const repositoryRevision = computed(() => {
+  if (activeTab.value === 'review' && taskId.value) {
+    return reviewRevision.value || analyses.value.find(item => item.id === taskId.value)?.head_sha
+  }
+  if (activeTab.value === 'code') return codeRevision.value || codeTarget.value?.revision || 'HEAD'
+  return architectureTask.value?.head_sha || 'HEAD'
+})
+
+function onCodeRevision(revision: string) {
+  codeRevision.value = revision
+  if (drawerFocus.value?.repositoryWide) focusRepository()
+  else if (drawerFocus.value?.revision !== revision) drawerFocus.value = null
 }
 
 function focusRepository() {
+  if (!repositoryRevision.value) return
   drawerFocus.value = {
     title: selected.value?.name ?? '仓库', subtitle: '全仓问答与批注', howPlain: '', targetType: 'module',
-    targetKey: `repository:${projectId.value}`, revision: architectureTask.value?.head_sha || 'HEAD', anchors: [], repositoryWide: true,
+    targetKey: `repository:${projectId.value}`, revision: repositoryRevision.value, anchors: [], repositoryWide: true,
   }
 }
 
@@ -430,11 +472,13 @@ function toggleDrawer() {
 }
 
 onUnmounted(() => {
+  setUnauthorizedHandler(null)
   session++; workspace++; changingAccount.value = true
   window.removeEventListener('hashchange', applyHistoryRoute)
   window.removeEventListener('scroll', updateBackToTop)
 })
 onMounted(async () => {
+  setUnauthorizedHandler(expireSession)
   window.addEventListener('hashchange', applyHistoryRoute)
   window.addEventListener('scroll', updateBackToTop, { passive: true })
   updateBackToTop()
@@ -465,7 +509,7 @@ onMounted(async () => {
       </div>
       <div class="nav-right">
         <template v-if="user && !restoring">
-          <button v-if="selected" type="button" class="btn btn-sm" :aria-pressed="Boolean(drawerFocus)" @click="toggleDrawer">
+          <button v-if="selected" type="button" class="btn btn-sm" :disabled="!drawerFocus && !repositoryRevision" :aria-pressed="Boolean(drawerFocus)" @click="toggleDrawer">
             问答与批注 <span v-if="openNoteCount" class="tab-count">{{ openNoteCount }}</span>
           </button>
           <button v-if="isAdmin || selected && isMaintainer" type="button" class="btn btn-sm" @click="showAccess = true">
@@ -512,7 +556,13 @@ onMounted(async () => {
             <label v-if="isServer">仓库所有者
               <select v-model="ownerId" name="ownerId" required>
                 <option :value="null" disabled>选择所有者</option>
-                <option v-for="person in candidates" :key="person.id" :value="person.id">{{ person.username }}</option>
+                <option v-for="person in owners" :key="person.id" :value="person.id">{{ person.username }}</option>
+              </select>
+            </label>
+            <label>审核者（可选）
+              <select v-model="reviewerId" name="reviewerId">
+                <option :value="null">不指定审核者</option>
+                <option v-for="person in reviewers" :key="person.id" :value="person.id">{{ person.username }}</option>
               </select>
             </label>
             <label>说明（可选）<input v-model="description" name="description" maxlength="2000" /></label>
@@ -543,6 +593,10 @@ onMounted(async () => {
               <form v-if="editingProject" class="edit-inline" @submit.prevent="saveProject(true)">
                 <input v-model="name" name="editProjectName" aria-label="仓库名称" required maxlength="100" />
                 <input v-model="description" name="editDescription" aria-label="仓库说明" maxlength="2000" />
+                <select v-model="reviewerId" name="editReviewerId" aria-label="审核者（可选）">
+                  <option :value="null">不指定审核者</option>
+                  <option v-for="person in reviewers" :key="person.id" :value="person.id">{{ person.username }}</option>
+                </select>
                 <button class="btn btn-primary btn-sm" :disabled="loading">保存</button>
               </form>
               <button type="button" class="btn btn-sm" :aria-expanded="editingProject" @click="toggleEdit">{{ editingProject ? '收起设置' : '仓库设置' }}</button>
@@ -555,20 +609,20 @@ onMounted(async () => {
             <span v-if="architectureTask" class="muted">{{ architectureTask.title }}</span>
           </div>
           <OverviewView v-if="activeTab === 'overview'" :project-id="selected.id" :revision="architectureTask?.head_sha || 'HEAD'"
-            :notes="notes" :impact="architectureTask?.result.impactTopology"
+            :notes="notes" :impact="architectureTask?.result?.impactTopology"
             @inspect="drawerFocus = $event" @open-code="jumpToAnchor" @error="failure" />
           <CodeExplorerView v-else-if="activeTab === 'code'" :project-id="selected.id" :repo-name="selected.name" :refs="refs"
             :latest-commit="history?.commits[0] || null" :total-commits="history?.total || 0"
             :initial-ref="codeTarget?.revision" :target-file="codeTarget?.path" :highlight-range="codeTarget?.range"
-            :notes="notes" :can-write="canWrite" @inspect="drawerFocus = $event" @open-commits="openGit('commits')" @error="failure" />
-          <GitWorkspaceView v-else-if="activeTab === 'git'" :key="gitPane" :project-id="selected.id" :can-write="canWriteGit" :can-preview="canWrite"
+            :notes="notes" :can-write="canWrite" @revision-changed="onCodeRevision" @inspect="drawerFocus = $event" @open-commits="openGit('commits')" @error="failure" />
+          <GitWorkspaceView v-else-if="activeTab === 'git'" :key="gitPane" :project-id="selected.id" :can-write="canWrite" :can-preview="canWrite"
             :git-status="gitStatus" :commits="history?.commits || []" :total-commits="history?.total || 0" :offset="offset" :initial-pane="gitPane"
-            @status-changed="refreshGitStatus" @committed="onCommitted" @branch-changed="onCommitted" @paginate="paginate"
+            @status-changed="gitStatus = $event" @committed="onCommitted" @branch-changed="onCommitted" @paginate="paginate"
             @open-source="openSource" @review-refs="openDraft" @preview-worktree="openDraft('HEAD', 'WORKTREE', '工作区变动预审', 'commit_compare')" @error="failure" />
-          <ReviewView v-else :project-id="selected.id" :can-write="canWrite" :can-fetch="isServer && canWriteGit"
-            :current-user-id="user.id" :member-count="contributorCount" :llm-configured="Boolean(aiStatus?.configured)"
+          <ReviewView v-else :project-id="selected.id" :can-write="canWrite" :can-fetch="isServer && canWrite"
+            :current-user="user" :can-review="canReview" :member-count="contributorCount" :llm-configured="Boolean(aiStatus?.configured)"
             :analyses="analyses" :commits="history?.commits || []" :refs-data="refs" :initial-task-id="taskId" :preset-compare="presetCompare" :notes="notes"
-            @select-task="selectTask" @analyses-changed="refreshAnalyses" @notes-changed="refreshNotes" @refs-updated="refs = $event"
+            @select-task="selectTask" @revision-changed="reviewRevision = $event" @analyses-changed="refreshAnalyses" @notes-changed="refreshNotes" @refs-updated="refs = $event"
             @preset-consumed="presetCompare = null" @inspect="drawerFocus = $event" @open-anchor="jumpToAnchor" @open-architecture="openArchitecture" />
           <ContextDrawer v-if="drawerFocus" :project-id="selected.id" :user-id="user.id" :focus="drawerFocus" :notes="notes" :can-write="canWrite"
             @close="drawerFocus = null" @clear-focus="focusRepository" @notes-changed="refreshNotes" @open-anchor="jumpToAnchor" />

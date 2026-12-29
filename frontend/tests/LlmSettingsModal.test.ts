@@ -1,4 +1,4 @@
-import { flushPromises, mount } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 import LlmSettingsModal from '../src/components/LlmSettingsModal.vue'
 import { api, type LlmSettings } from '../src/api'
@@ -15,6 +15,19 @@ const settings: LlmSettings = {
 }
 
 afterEach(() => vi.resetAllMocks())
+enableAutoUnmount(afterEach)
+
+it('closes on Escape and releases its listener on unmount', () => {
+  const close = vi.fn()
+  const modal = mount(LlmSettingsModal, { props: { settings, isAdmin: true, onClose: close } })
+  expect(modal.get('.model-body').find('button[type=submit]').exists()).toBe(true)
+  const escape = () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+  escape()
+  expect(close).toHaveBeenCalledTimes(1)
+  modal.unmount()
+  escape()
+  expect(close).toHaveBeenCalledTimes(1)
+})
 
 it('reads models without a model name and saves only after the user selects one and submits', async () => {
   const request = vi.mocked(api)

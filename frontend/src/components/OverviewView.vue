@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { api, type Anchor, type DrawerFocus, type ImpactTopology, type MacroFlow, type MaintenanceNote, type RepoTopology } from '../api'
+import { api, type Anchor, type DataEntityNode, type DrawerFocus, type ImpactTopology, type MacroFlow, type MaintenanceNote, type RepoTopology } from '../api'
 import TopologyCanvas, { type TopologyCrumb, type TopologyTone } from './TopologyCanvas.vue'
 
 const props = withDefaults(defineProps<{
@@ -163,14 +163,24 @@ const nodes = computed(() => {
 })
 
 const edges = computed(() => {
-  const links = mode.value === 'data' ? topology.value?.dataGraph.edges
-    : components.value?.edges ?? subgraph.value?.edges ?? topology.value?.l1.edges
-  return (links ?? []).map(edge => ({
-    ...edge, label: edge.kind === 'foreignKey'
-      ? [edge.childColumns?.join('、'), edge.parentColumns?.join('、')].filter(Boolean).join(' → ') || '外键'
-      : `调用 ×${edge.weight}`,
-  }))
+  if (mode.value === 'data') return topology.value?.dataGraph.edges ?? []
+  const graph = components.value ?? subgraph.value ?? topology.value?.l1
+  return graph?.semanticEdges?.length ? graph.semanticEdges : graph?.edges ?? []
 })
+
+function describeEntity(node: DataEntityNode) {
+  const graph = topology.value!.dataGraph
+  const table = (id: string) => graph.nodes.find(entity => entity.id === id)?.subtitle || id
+  const fields = node.fields.map(field => [
+    field.name, field.type, field.primary && '主键', field.line && `第 ${field.line} 行`,
+  ].filter(Boolean).join(' · '))
+  const constraints = graph.edges.filter(edge => edge.kind === 'foreignKey' && (edge.from === node.id || edge.to === node.id))
+    .map(edge => [
+      `${table(edge.from)}.${edge.childColumns?.join('、') || '?'} → ${table(edge.to)}.${edge.parentColumns?.join('、') || '?'}`,
+      edge.onDelete && 'onDelete ' + edge.onDelete, edge.onUpdate && 'onUpdate ' + edge.onUpdate,
+    ].filter(Boolean).join(' · '))
+  return [`字段（${fields.length}/${node.fieldCount}）`, ...fields, '', '外键约束', ...(constraints.length ? constraints : ['无'])].join('\n')
+}
 
 function setMode(next: typeof mode.value) {
   if (next === 'flows' && mode.value !== 'flows') flowScope.value = submoduleId.value
@@ -199,7 +209,7 @@ function inspectNode(id: string) {
   if (!node) return
   const targetType = mode.value === 'data' ? 'symbol' : components.value ? 'file' : subgraph.value ? 'submodule' : 'module'
   emit('inspect', {
-    title: node.title, subtitle: node.subtitle, howPlain: node.subtitle,
+    title: node.title, subtitle: node.subtitle, howPlain: 'fields' in node ? describeEntity(node) : node.subtitle,
     targetType, targetKey: id, revision: version.value, anchors: node.anchors,
     relatedNoteIds: noteGroups.value.get(id)?.map(note => note.id),
     ...('path' in node ? { filePath: node.path } : {}),
@@ -233,7 +243,8 @@ function inspectStep(flow: MacroFlow, step: MacroFlow['steps'][number]) {
 
       <TopologyCanvas v-if="mode !== 'flows'" :nodes="nodes" :edges="edges" :selected-id="selectedId"
         :breadcrumbs="breadcrumbs" :can-go-up="mode === 'architecture' && Boolean(moduleId)" :can-go-root="mode === 'architecture' && Boolean(moduleId)"
-        @select="inspectNode" @drill-down="drill" @go-up="goUp" @go-root="goTo()" @navigate-crumb="navigateCrumb" />
+        @select="inspectNode" @open-source="emit('openCode', $event, version)"
+        @drill-down="drill" @go-up="goUp" @go-root="goTo()" @navigate-crumb="navigateCrumb" />
 
       <section v-if="mode === 'flows' || components && mode === 'architecture'" ref="flowSection" class="stack-sm architecture-flows">
         <div class="row-between">

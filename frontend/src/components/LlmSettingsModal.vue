@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, type LlmPreset, type LlmSettings } from '../api'
 
 const props = defineProps<{
@@ -11,6 +11,12 @@ const emit = defineEmits<{
   close: []
   updated: [settings: LlmSettings]
 }>()
+
+function closeOnEscape(event: KeyboardEvent) {
+  if (event.key === 'Escape') emit('close')
+}
+onMounted(() => window.addEventListener('keydown', closeOnEscape))
+onBeforeUnmount(() => window.removeEventListener('keydown', closeOnEscape))
 
 const form = reactive({
   provider: props.settings?.provider || 'openai_compatible',
@@ -113,14 +119,14 @@ async function save() {
 </script>
 
 <template>
-  <div class="modal-mask" role="dialog" aria-label="AI 设置" @click.self="emit('close')">
+  <div class="modal-mask" role="dialog" aria-modal="true" aria-label="AI 设置" @click.self="emit('close')">
     <div class="card modal-panel">
       <div class="card-head">
         <span class="card-title">AI 模型接口</span>
         <button type="button" class="icon-close" aria-label="关闭模型设置" @click="emit('close')">✕</button>
       </div>
 
-      <div class="pad-md stack-md">
+      <div class="pad-md stack-md model-body">
         <div class="row-between">
           <span class="badge" :class="settings?.configured ? 'badge-green' : ''">
             {{ settings?.configured ? `已配置 (${settings.masked_key})` : '未配置密钥 · 静态模式' }}
@@ -215,6 +221,11 @@ async function save() {
 </template>
 
 <style scoped>
+.model-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.model-body :is(label, .badge, .chip-btn, select) { min-width: 0; max-width: 100%; white-space: normal; }
+@media (max-width: 540px) {
+  .model-body .grid-2 { grid-template-columns: minmax(0, 1fr); }
+}
 .model-controls {
   display: flex;
   flex-wrap: wrap;

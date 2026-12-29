@@ -2,6 +2,8 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 import { api, readPdf } from '../src/api'
 import CodeExplorerView from '../src/components/CodeExplorerView.vue'
+import GitWorkspaceView from '../src/components/GitWorkspaceView.vue'
+import type { GitStatus } from '../src/api'
 
 vi.mock('../src/api', () => ({ api: vi.fn(), readPdf: vi.fn() }))
 
@@ -71,4 +73,90 @@ it('reads the selected PDF revision and shows a download fallback without an inl
   expect(explorer.get('a[download]').attributes()).toMatchObject({ href: 'blob:pdf-fixture', download: '文档.pdf' })
   explorer.unmount()
   expect(revokeObjectURL).toHaveBeenCalledWith('blob:pdf-fixture')
+})
+
+function deferred() {
+  let resolve!: (value: unknown) => void
+  const promise = new Promise<unknown>(done => { resolve = done })
+  return { promise, resolve }
+}
+
+it('keeps the latest tree, directory README and source, even after revisiting the same folder', async () => {
+  const oldTree = deferred(), oldReadme = deferred(), oldSource = deferred()
+  const files = ['README.md', 'src/a.py', 'b.py'].map(path => ({ path, oid: path }))
+  const request = vi.mocked(api)
+  request.mockReturnValueOnce(oldTree.promise).mockResolvedValueOnce({ revision, files, truncated: true })
+    .mockReturnValueOnce(oldReadme.promise)
+    .mockResolvedValueOnce({ path: 'README.md', revision, content: '# 说明已更新' })
+    .mockReturnValueOnce(oldSource.promise)
+    .mockResolvedValueOnce({ path: 'b.py', revision, content: 'print(42)' })
+  const explorer = mount(CodeExplorerView, {
+    props: { projectId: 2, repoName: 'Demo', refs: null, latestCommit: null, totalCommits: 2 },
+  })
+  await explorer.setProps({ initialRef: revision })
+  await flushPromises()
+  oldTree.resolve(tree)
+  await flushPromises()
+  expect(explorer.get('[role=status]').text()).toMatch(/文件树已截断.*路径筛选/)
+  const row = (name: string) => explorer.findAll('.tree-row').find(item => item.text() === name)!
+  await row('src').trigger('click')
+  await explorer.get('button.up-row[type=button]').trigger('click')
+  await flushPromises()
+  oldReadme.resolve({ path: 'README.md', revision, content: '# 过时内容' })
+  await flushPromises()
+  expect(explorer.get('.readme-box').text()).toContain('说明已更新')
+  await row('README.md').trigger('click')
+  await row('b.py').trigger('click')
+  await flushPromises()
+  oldSource.resolve({ path: 'README.md', revision, content: '# 过时源码' })
+  await flushPromises()
+  expect(explorer.get('.code-cell').text()).toBe('print(42)')
+  expect(explorer.emitted('revisionChanged')?.at(-1)).toEqual([revision])
+  explorer.unmount()
+})
+
+it('refreshes the selected diff on each Git status, follows a staged path and hides deleted worktree files', async () => {
+  const first = { path: 'a.py', status: 'modified' as const }
+  const removed = { path: 'b.py', status: 'deleted' as const }
+  const gitStatus: GitStatus = { branch: 'main', head_sha: revision, clean: false, staged: [first], unstaged: [removed], untracked: [] }
+  const updated = { ...gitStatus, staged: [first, removed], unstaged: [] }
+  const request = vi.mocked(api)
+  request.mockResolvedValueOnce({ diff: 'old' }).mockResolvedValueOnce({ diff: 'refreshed' })
+    .mockResolvedValueOnce({ diff: 'deleted' }).mockResolvedValueOnce(updated).mockResolvedValueOnce({ diff: 'staged deletion' })
+  const view = mount(GitWorkspaceView, {
+    props: { projectId: 2, canWrite: true, gitStatus, commits: [], totalCommits: 0, offset: 0 },
+  })
+  await flushPromises()
+  await view.setProps({ gitStatus: { ...gitStatus } })
+  await flushPromises()
+  expect(view.get('.git-right').text()).toContain('refreshed')
+  expect(view.get('.git-right').text()).toContain('打开工作区文件')
+  await view.findAll('.git-file-btn')[1].trigger('click')
+  await flushPromises()
+  expect(view.get('.git-right').text()).not.toContain('打开工作区文件')
+  await view.get('button[title=暂存文件]').trigger('click')
+  await flushPromises()
+  expect(view.emitted('statusChanged')).toEqual([[updated]])
+  await view.setProps({ gitStatus: updated })
+  await flushPromises()
+  expect(request).toHaveBeenLastCalledWith('/projects/2/git/diff?file=b.py&staged=true')
+  expect(view.get('.git-right').text()).toContain('staged deletion')
+  expect(view.get('.git-right').text()).not.toContain('打开工作区文件')
+  view.unmount()
+})
+
+it('keeps the latest selected commit when the first request finishes last', async () => {
+  const pending = deferred()
+  const commits = ['first', 'second'].map(sha => ({ sha, short_sha: sha, subject: sha, date: '' }))
+  const extra = { parents: [], files: [], stats: { files: 0, additions: 0, deletions: 0 } }
+  vi.mocked(api).mockReturnValueOnce(pending.promise).mockResolvedValueOnce({ ...commits[1], ...extra })
+  const view = mount(GitWorkspaceView, {
+    props: { projectId: 2, canWrite: false, gitStatus: null, commits, totalCommits: 2, offset: 0, initialPane: 'commits' },
+  })
+  await view.findAll('.commit-item')[1].trigger('click')
+  await flushPromises()
+  pending.resolve({ ...commits[0], ...extra })
+  await flushPromises()
+  expect(view.get('.commit-detail-head h3').text()).toBe('second')
+  view.unmount()
 })

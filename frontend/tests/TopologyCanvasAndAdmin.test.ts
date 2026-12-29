@@ -266,13 +266,15 @@ it('adds, updates and removes members, then creates and updates global users', a
   await flushPromises()
   expect(mockApi).toHaveBeenCalledWith('/admin/users', 'POST', { username: 'fresh', password: 'example-password', role: 'user' })
   await wrapper.get('[aria-label="编辑 fresh"]').trigger('click')
-  await wrapper.get('[name=editUserRole]').setValue('admin')
+  expect(wrapper.findAll('[name=editUserRole] option').map(option => option.attributes('value')).sort())
+    .toEqual(['', 'admin', 'developer', 'reviewer', 'user'])
+  await wrapper.get('[name=editUserRole]').setValue('reviewer')
   await wrapper.get('[name=resetPassword]').setValue('reset-password')
   await wrapper.get('form[aria-label=编辑用户]').trigger('submit')
   await flushPromises()
-  expect(mockApi).toHaveBeenCalledWith('/admin/users/4', 'PATCH', { role: 'admin', password: 'reset-password' })
+  expect(mockApi).toHaveBeenCalledWith('/admin/users/4', 'PATCH', { role: 'reviewer', password: 'reset-password' })
   expect(wrapper.emitted('updated')).toHaveLength(5)
-  expect(wrapper.get('[name=newPassword]').element.value).toBe('')
+  expect(wrapper.get<HTMLInputElement>('[name=newPassword]').element.value).toBe('')
   wrapper.unmount()
 })
 
@@ -289,3 +291,28 @@ it('restricts maintainers to managed projects and reports a failed member lookup
   wrapper.unmount()
 })
 
+
+it('keeps parallel edge kinds distinct and opens only the first source anchor by mouse or keyboard', async () => {
+  const anchor = { path: 'src/example.py', line: 18, label: 'build' }
+  const wrapper = mount(TopologyCanvas, {
+    props: {
+      nodes: ['a', 'b'].map(id => ({ id, title: id, subtitle: '' })),
+      edges: [
+        { from: 'a', to: 'b', kind: 'import', weight: 1, anchors: [] },
+        { from: 'a', to: 'b', kind: 'call', weight: 2 },
+        { from: 'a', to: 'b', kind: 'build', weight: 3, anchors: [anchor, { ...anchor, line: 40 }] },
+        { from: 'a', to: 'b', kind: 'foreignKey' },
+        { from: 'a', to: 'b', weight: 5 },
+      ],
+    },
+  })
+  expect(wrapper.findAll('.topology-edge text').map(edge => edge.text())).toEqual(['导入 ×1', '调用 ×2', '构建 ×3', '外键', '依赖 ×5'])
+  expect(wrapper.findAll('.topology-edge[role=button]')).toHaveLength(1)
+  await wrapper.get('.topology-edge').trigger('click')
+  const edge = wrapper.get('.topology-edge[role=button]')
+  expect(edge.attributes('tabindex')).toBe('0')
+  await edge.get('.edge-hit').trigger('click')
+  await edge.trigger('keydown', { key: 'Enter' })
+  expect(wrapper.emitted('openSource')).toEqual([[anchor], [anchor]])
+  wrapper.unmount()
+})

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, reactive, ref, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
   api, type AnalysisDetail, type Anchor, type ChatThreadDetail, type DrawerFocus, type MaintenanceNote,
   type SendChatMessagePayload, type SendChatMessageResponse,
@@ -13,6 +13,17 @@ const emit = defineEmits<{ close: []; clearFocus: []; openAnchor: [anchor: Ancho
 
 const kinds: Record<MaintenanceNote['kind'], string> = { issue: '问题', pitfall: '避坑', refactor: '重构', note: '备注' }
 const globalFocus = computed(() => props.focus.repositoryWide)
+const revision = computed(() => props.focus.revision || 'HEAD')
+const previousRevision = ref('')
+function shortRevision(value: string) {
+  return /^[a-f0-9]{40,64}$/i.test(value) ? value.slice(0, 8) : value
+}
+watch(revision, (_, previous) => { previousRevision.value = previous })
+function closeOnEscape(event: KeyboardEvent) {
+  if (event.key === 'Escape' && !document.querySelector('.modal-mask')) emit('close')
+}
+onMounted(() => window.addEventListener('keydown', closeOnEscape))
+onBeforeUnmount(() => window.removeEventListener('keydown', closeOnEscape))
 const scope = ref<'related' | 'all'>('related')
 const onlyOpen = ref(true)
 const primaryPath = computed(() => props.focus.filePath || props.focus.anchors[0]?.path || '')
@@ -97,7 +108,7 @@ function ask(preset?: string) {
   if (!question || chatDisabled.value) return
   const previous = state.activeThread
   const payload: SendChatMessagePayload = {
-    thread_id: previous?.id ?? null, question, revision: props.focus.revision || 'HEAD',
+    thread_id: previous?.id ?? null, question, revision: revision.value,
     ...(!globalFocus.value && {
       target_path: primaryPath.value, target_line: primaryLine.value, target_label: props.focus.title.slice(0, 200),
     }),
@@ -169,7 +180,7 @@ async function openNote(note: MaintenanceNote) {
   if (note.task_id && (scope.value === 'all' || note.task_id !== focus.taskId || focus.targetType === 'pr')) {
     try {
       const detail = await api<AnalysisDetail>(`/projects/${props.projectId}/analyses/${note.task_id}`)
-      const oldFile = detail.result.fileChanges.some(file =>
+      const oldFile = detail.result?.fileChanges?.some(file =>
         file.status === 'deleted' && file.path === note.file_path || file.oldPath === note.file_path && file.path !== note.file_path)
       revision = oldFile ? detail.base_sha : detail.head_sha
     } catch (err) {
@@ -211,6 +222,10 @@ async function openNote(note: MaintenanceNote) {
       </section>
 
       <section v-else-if="shownTab === 'chat'" class="drawer-chat" aria-label="对话问答">
+        <div class="row-gap" aria-live="polite">
+          <span class="badge badge-blue" :title="revision">当前问答版本 · {{ shortRevision(revision) }}</span>
+          <span v-if="previousRevision" class="muted">已从 {{ shortRevision(previousRevision) }} 切换版本，历史消息保留原版本。</span>
+        </div>
         <div class="chat-toolbar">
           <select aria-label="选择对话" :value="chat.activeThread?.id ?? ''" :disabled="chatDisabled || !chat.threads.length" @change="selectThread">
             <option v-if="!chat.activeThread" value="" disabled>{{ chat.threads.length ? '选择对话' : '暂无对话' }}</option>
@@ -229,6 +244,7 @@ async function openNote(note: MaintenanceNote) {
           <article v-for="message in chat.activeThread?.messages ?? []" :key="message.id" class="chat-message"
             :class="message.role === 'user' ? 'chat-question' : 'qa-answer'" :aria-label="message.role === 'user' ? '你的问题' : '助手回答'">
             <span v-if="message.role === 'user' && message.meta.targetLabel" class="badge badge-blue">{{ message.meta.targetLabel }}</span>
+            <small v-if="message.meta.revision && message.meta.revision !== revision" :title="message.meta.revision" class="muted">历史版本 {{ shortRevision(message.meta.revision) }}</small>
             <p>{{ message.content }}</p>
             <ul v-if="message.meta.keyPoints?.length"><li v-for="(point, index) in message.meta.keyPoints" :key="index">{{ point }}</li></ul>
             <div v-if="message.meta.anchors?.length" class="row-gap">

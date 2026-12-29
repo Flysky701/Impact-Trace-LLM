@@ -119,12 +119,12 @@ async function handler(path: string, method = 'GET', payload?: unknown): Promise
   if (path.startsWith('/users/assignable')) return [owner, viewer, admin, second]
   if (path === '/admin/users') return { users: [{ ...owner, memberships: [{ project_id: 1, project_name: project.name, access_level: 'maintainer' }] }] }
   if (path === '/projects' && method === 'POST') {
-    const created = { ...project, id: 2, name: body.name as string, owner_id: body.owner_id ?? actor?.id, repository_path: body.repository_path as string, my_access: 'maintainer' } as Project
+    const created = { ...project, id: 2, name: body.name as string, owner_id: body.owner_id ?? actor?.id, reviewer_id: body.reviewer_id, repository_path: body.repository_path as string, my_access: 'maintainer' } as Project
     projects = [created]
     return created
   }
-  if (path === '/projects/1' && method === 'PATCH') {
-    const updated = { ...project, ...body, my_access: 'maintainer' as const }
+  if (path === '/projects/' + projects[0]?.id && method === 'PATCH') {
+    const updated = { ...projects[0], ...body, my_access: 'maintainer' as const }
     projects = [updated]
     return updated
   }
@@ -234,7 +234,7 @@ it('从默认拓扑逐层下钻，并在数据模型和可筛选的业务流程�
   expect(app.get('.qa-answer').text()).toContain('该组件负责解析请求')
   expect(mockApi).toHaveBeenCalledWith('/projects/1/chats/messages', 'POST', expect.objectContaining({ target_path: appPath, target_line: 2 }))
   await button('宏观业务流程').trigger('click')
-  expect(app.get('select[aria-label=按子域筛选]').element.value).toBe('app/routes')
+  expect(app.get<HTMLSelectElement>('select[aria-label=按子域筛选]').element.value).toBe('app/routes')
   expect(app.get('option[value="app/routes"]').text()).toBe('接口服务 · 请求路由')
   await app.get('select[aria-label=按子域筛选]').setValue('ops/jobs')
   expect(app.text()).toContain('当前范围没有可展示的流程')
@@ -361,12 +361,12 @@ it('从工作区打开预审草稿，提交 HEAD → WORKTREE 后进入合并请
   await flushPromises()
   await button('预览工作区拓扑影响 →').trigger('click')
   await flushPromises()
-  expect(app.get('.pr-form').text()).toContain('HEAD→ 待审版本 WORKTREE')
+  expect(app.get('.pr-form').text()).toContain('对比最新提交 HEAD 与当前工作区快照 WORKTREE')
   expect(mockApi.mock.calls.some(([path, method]) => path.endsWith('/analyses') && method === 'POST')).toBe(false)
   await app.get('.pr-form').trigger('submit')
   await flushPromises()
   expect(mockApi).toHaveBeenCalledWith('/projects/1/analyses', 'POST', {
-    task_type: 'commit_compare', title: '工作区变动预审', user_prompt: '', base_ref: 'HEAD', head_ref: 'WORKTREE',
+    task_type: 'commit_compare', title: '工作区变动预审', user_prompt: '', base_ref: 'HEAD', head_ref: 'WORKTREE', use_llm: false,
   })
   expect(window.location.hash).toBe('#/projects/1/pulls/20')
   expect(app.text()).toContain('入口校验改动')
@@ -410,11 +410,14 @@ it('保留源码到提交历史、Git 写操作和从提交发起分支合并请
   await app.get('.branch-tools form').trigger('submit')
   await flushPromises()
   expect(mockApi).toHaveBeenCalledWith('/projects/1/git/branches', 'POST', { name: 'feature/example' })
+  const statusRequests = () => mockApi.mock.calls.filter(([path]) => path.endsWith('/git/status')).length
+  const before = statusRequests()
   await button('全部暂存').trigger('click')
   await flushPromises()
   await button('全部取消暂存').trigger('click')
   await flushPromises()
   expect(mockApi).toHaveBeenCalledWith('/projects/1/git/unstage', 'POST', { files: [], all: true })
+  expect(statusRequests()).toBe(before)
   await button('全部暂存').trigger('click')
   await flushPromises()
   await app.get('[name=commitMessage]').setValue('校验入口')
@@ -457,7 +460,7 @@ it('服务器管理员进入同一工作台，静默处理本地接口 404，并
   await app.get('[name=ownerId]').setValue(owner.id)
   await app.get('.form-panel').trigger('submit')
   await flushPromises()
-  expect(mockApi).toHaveBeenCalledWith('/projects', 'POST', { name: '新仓库', description: '', repository_path: '/repositories/new', owner_id: owner.id })
+  expect(mockApi).toHaveBeenCalledWith('/projects', 'POST', { name: '新仓库', description: '', repository_path: '/repositories/new', owner_id: owner.id, reviewer_id: null })
   expect(app.get('.repo-name').text()).toBe('新仓库')
 })
 
@@ -492,7 +495,7 @@ it('首次进入加载历史，切换上下文、仓库视图和抽屉后保留�
   await button('× 切回全仓').trigger('click')
   expect(app.find('.chat-context').exists()).toBe(false)
   expect(app.get('.chat-messages').text()).toContain('之前的问题')
-  expect(app.get('input[name=drawerQuestion]').element.value).toBe('尚未发送的问题')
+  expect(app.get<HTMLInputElement>('input[name=drawerQuestion]').element.value).toBe('尚未发送的问题')
   await button('问题批注 (1)').trigger('click')
   await app.get('[aria-label=关闭详情抽屉]').trigger('click')
   await button('代码仓库').trigger('click')
@@ -500,7 +503,7 @@ it('首次进入加载历史，切换上下文、仓库视图和抽屉后保留�
   await app.get('.nav-right button').trigger('click')
   expect(button('问题批注 (1)').attributes('aria-pressed')).toBe('true')
   await button('对话问答').trigger('click')
-  expect(app.get('input[name=drawerQuestion]').element.value).toBe('尚未发送的问题')
+  expect(app.get<HTMLInputElement>('input[name=drawerQuestion]').element.value).toBe('尚未发送的问题')
   expect(app.get('.chat-messages').text()).toContain('之前的问题')
   expect(mockApi.mock.calls.filter(([path]) => path === '/projects/1/chats')).toHaveLength(1)
   await button(`${appPath}:L2`, '.qa-answer').trigger('click')
@@ -539,7 +542,7 @@ it('新建对话，沿用会话 ID 多轮追问，切换和删除会话后显示
   })
   expect(app.findAll('.chat-message')).toHaveLength(4)
   expect(app.findAll('.chat-question').map(item => item.get('p').text())).toEqual(['这个模块的职责是什么？', '全仓还有哪些模块？'])
-  expect(app.get('input[name=drawerQuestion]').element.value).toBe('')
+  expect(app.get<HTMLInputElement>('input[name=drawerQuestion]').element.value).toBe('')
   await picker.setValue('10')
   await flushPromises()
   expect(mockApi).toHaveBeenCalledWith('/projects/1/chats/10')
@@ -570,24 +573,24 @@ it('快速切换账号和仓库时，各自读取并恢复独立的聊天记录�
   await flushPromises()
   await app.get('.nav-right button').trigger('click')
   expect(app.get('.chat-question').text()).toBe('浏览者对话')
-  expect(app.get('input[name=drawerQuestion]').element.value).toBe('')
+  expect(app.get<HTMLInputElement>('input[name=drawerQuestion]').element.value).toBe('')
   await app.get('input[name=drawerQuestion]').setValue('浏览者草稿')
   await app.get('select[aria-label=快速切换账号]').setValue(owner.id)
   await flushPromises()
   await app.get('.nav-right button').trigger('click')
   expect(app.get('.chat-question').text()).toBe('所有者对话')
-  expect(app.get('input[name=drawerQuestion]').element.value).toBe('所有者草稿')
+  expect(app.get<HTMLInputElement>('input[name=drawerQuestion]').element.value).toBe('所有者草稿')
   await button('另一仓库', '.repo-pills').trigger('click')
   await flushPromises()
   await app.get('.nav-right button').trigger('click')
   expect(mockApi).toHaveBeenCalledWith('/projects/2/chats')
   expect(app.get('.chat-question').text()).toBe('另一仓库对话')
-  expect(app.get('input[name=drawerQuestion]').element.value).toBe('')
+  expect(app.get<HTMLInputElement>('input[name=drawerQuestion]').element.value).toBe('')
   await button(project.name, '.repo-pills').trigger('click')
   await flushPromises()
   await app.get('.nav-right button').trigger('click')
   expect(app.get('.chat-question').text()).toBe('所有者对话')
-  expect(app.get('input[name=drawerQuestion]').element.value).toBe('所有者草稿')
+  expect(app.get<HTMLInputElement>('input[name=drawerQuestion]').element.value).toBe('所有者草稿')
 })
 
 it('账号切换后才返回的消息仍写回发起账号的会话', async () => {
@@ -631,7 +634,7 @@ it('历史加载失败后可以重试，发送失败时草稿保留', async () =
   await app.get('.ask-inline').trigger('submit')
   await flushPromises()
   expect(app.get('.drawer-chat [role=alert]').text()).toContain('提问暂不可用')
-  expect(app.get('input[name=drawerQuestion]').element.value).toBe('重试用的草稿')
+  expect(app.get<HTMLInputElement>('input[name=drawerQuestion]').element.value).toBe('重试用的草稿')
 })
 
 it('切换并记住明暗主题，拒绝无效的已存设置', async () => {
@@ -669,3 +672,126 @@ it('滚动超过 180px 显示回到顶部按钮，抽屉打开时让出位置', 
   expect(app.find('.back-to-top').exists()).toBe(false)
 })
 
+
+it('只列出审核者，可在创建项目时指定，并从仓库设置清除或重新指派', async () => {
+  const app = await render()
+  await button('+ 接入仓库').trigger('click')
+  await flushPromises()
+  expect(app.findAll('[name=reviewerId] option').map(node => node.text())).toEqual(['不指定审核者', second.username])
+  await app.get('[name=projectName]').setValue('本地工作区')
+  await app.get('[name=repositoryPath]').setValue('D:/example/new')
+  await app.get('[name=reviewerId]').setValue(second.id)
+  await app.get('.form-panel').trigger('submit')
+  await flushPromises()
+  expect(mockApi).toHaveBeenCalledWith('/projects', 'POST', expect.objectContaining({ reviewer_id: second.id }))
+  await button('仓库设置').trigger('click')
+  await flushPromises()
+  expect(app.get<HTMLSelectElement>('[name=editReviewerId]').element.selectedOptions[0].text).toBe(second.username)
+  await app.get('[name=editReviewerId] option').setValue()
+  await app.get('.edit-inline').trigger('submit')
+  await flushPromises()
+  expect(mockApi).toHaveBeenCalledWith('/projects/2', 'PATCH', expect.objectContaining({ reviewer_id: null }))
+  await button('仓库设置').trigger('click')
+  await app.get('[name=editReviewerId]').setValue(second.id)
+  await app.get('.edit-inline').trigger('submit')
+  await flushPromises()
+  expect(mockApi).toHaveBeenCalledWith('/projects/2', 'PATCH', expect.objectContaining({ reviewer_id: second.id }))
+})
+
+it.each([
+  ['user', undefined, false, false], ['user', 'viewer', false, false], ['reviewer', 'viewer', false, false],
+  ['reviewer', 'maintainer', false, true], ['developer', 'collaborator', true, false], ['admin', undefined, true, true],
+] as const)('权限组合 %s / %s 的写入和签署入口独立', async (role, access, canWrite, canSign) => {
+  actor = { ...owner, id: 99, role }
+  mockApi.mockImplementation((async (path, method, body) => path === '/projects'
+    ? [{ ...project, my_access: access }] : handler(path, method, body)) as typeof api)
+  const app = await render()
+  await button('提交与分支').trigger('click')
+  expect(app.find('.git-commit-box').exists()).toBe(canWrite)
+  expect(app.text().includes('预览工作区拓扑影响')).toBe(canWrite)
+  await app.get('.repo-tabs button:last-child').trigger('click')
+  expect(app.text().includes('新建分析')).toBe(canWrite)
+  await app.get('.pr-list-item').trigger('click')
+  await flushPromises()
+  expect(app.text().includes('审阅签署')).toBe(canSign)
+  expect(app.text().includes('重新分析（重试）')).toBe(canWrite)
+  if (role === 'reviewer') expect(app.text()).not.toMatch(/仓库设置|接入仓库|仓库成员/)
+})
+
+it('从历史提交发起 PR 时即使 main 存在也始终使用实际父提交', async () => {
+  const parent = 'c'.repeat(40)
+  mockApi.mockImplementation((async (path, method, body) => path.endsWith('/commits/' + head)
+    ? { ...commitDetail, parents: [parent] } : handler(path, method, body)) as typeof api)
+  const app = await render()
+  await button('提交与分支').trigger('click')
+  await app.get('.seg-tabs button:last-child').trigger('click')
+  await flushPromises()
+  await button('发起合并请求').trigger('click')
+  expect(app.get<HTMLSelectElement>('[name=baseRef]').element.value).toBe(parent)
+  await app.get('.pr-form').trigger('submit')
+  expect(mockApi).toHaveBeenCalledWith('/projects/1/analyses', 'POST', expect.objectContaining({ base_ref: parent, head_ref: head }))
+})
+
+it('报告全仓问答绑定固定提交，代码浏览切换后提示新版本并响应 Escape', async () => {
+  const pinned = 'd'.repeat(40)
+  analyses = [{ ...detail, head_sha: pinned }]
+  window.history.replaceState(null, '', '/#/projects/1/pulls/12')
+  mockApi.mockImplementation((async (path, method, body) => path.includes('/files?revision=WORKTREE')
+    ? { files: [], revision: 'WORKTREE', truncated: false } : handler(path, method, body)) as typeof api)
+  const app = await render()
+  await app.get('.nav-right button').trigger('click')
+  expect(app.get('.drawer-chat').text()).toContain(pinned.slice(0, 8))
+  await app.get('.prompt-chips button').trigger('click')
+  await flushPromises()
+  expect(mockApi).toHaveBeenCalledWith('/projects/1/chats/messages', 'POST', expect.objectContaining({ revision: pinned }))
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+  await app.vm.$nextTick()
+  expect(app.find('.inspector-drawer').exists()).toBe(false)
+  await button('代码仓库').trigger('click')
+  await flushPromises()
+  await app.get('.nav-right button').trigger('click')
+  await app.get('[name=codeRefSelect]').setValue('WORKTREE')
+  await flushPromises()
+  expect(app.get('.drawer-chat').text()).toContain('当前问答版本 · WORKTREE')
+  expect(app.get('.drawer-chat').text()).toContain('已从 ' + head.slice(0, 8) + ' 切换版本')
+  expect(app.get('.chat-messages').text()).toContain('历史版本 ' + pinned.slice(0, 8))
+})
+
+it('子组件自行处理过期请求时也能清除会话与报告路由', async () => {
+  const actual = await vi.importActual<typeof import('../src/api')>('../src/api')
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ detail: '会话过期' }, { status: 401 })))
+  window.history.replaceState(null, '', '/#/projects/1/pulls/12')
+  const app = await render()
+  mockApi.mockImplementationOnce(actual.api)
+  await button('检查与覆盖率').trigger('click')
+  await flushPromises()
+  expect(app.text()).toContain('登录代码审阅工作台')
+  expect(app.find('.repo-header').exists()).toBe(false)
+  expect(window.location.hash).toBe('')
+})
+
+it('拓扑边跳转到首个锚点，并在数据模型详情中显示所有字段及两个方向的外键约束', async () => {
+  const graph = structuredClone(topology)
+  graph.l1.edges[0] = { ...graph.l1.edges[0], anchors: [anchor, { ...anchor, line: 8 }], kind: 'call' }
+  const entity = graph.dataGraph.nodes[0]
+  entity.fields.push(...[3, 4, 5, 6, 7].map(line => ({ name: 'column_' + line, type: 'text', line })))
+  entity.fieldCount = entity.fields.length
+  Object.assign(graph.dataGraph.edges[0], { onDelete: 'CASCADE', onUpdate: 'RESTRICT' })
+  mockApi.mockImplementation((async (path, method, body) => path.includes('/topology?') ? graph : handler(path, method, body)) as typeof api)
+  const app = await render()
+  await app.get('.topology-edge[role=button]').trigger('click')
+  await flushPromises()
+  expect(mockApi).toHaveBeenCalledWith('/projects/1/files?revision=' + graph.commit + '&limit=3500')
+  expect(app.get('.highlighted .gutter-ln').text()).toBe('2')
+  await button('架构拓扑').trigger('click')
+  await flushPromises()
+  await button('数据模型拓扑').trigger('click')
+  await button('任务表').trigger('click')
+  await button('当前详情').trigger('click')
+  expect(app.get('.drawer-text').text()).toContain('id · integer · 主键')
+  expect(app.get('.drawer-text').text()).toContain('column_7 · text · 第 7 行')
+  for (const table of ['任务表', '账户表']) {
+    await button(table).trigger('click')
+    expect(app.get('.drawer-text').text()).toContain('tasks.owner_id → accounts.id · onDelete CASCADE · onUpdate RESTRICT')
+  }
+})

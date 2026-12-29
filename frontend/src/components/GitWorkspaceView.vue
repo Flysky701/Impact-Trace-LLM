@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api, type Commit, type CommitDetail, type GitStatus } from '../api'
 
 const props = defineProps<{
@@ -14,7 +14,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  statusChanged: []
+  statusChanged: [status: GitStatus]
   committed: []
   branchChanged: []
   paginate: [delta: number]
@@ -34,6 +34,8 @@ const selectedFile = ref<{ path: string; staged: boolean } | null>(null)
 const fileDiffText = ref('')
 const selectedCommit = ref<CommitDetail | null>(null)
 let diffRequest = 0
+let commitRequest = 0
+onBeforeUnmount(() => { diffRequest++; commitRequest++ })
 
 const unstagedAll = computed(() => [
   ...(props.gitStatus?.unstaged || []),
@@ -43,6 +45,8 @@ const unstagedAll = computed(() => [
 const changeCount = computed(() =>
   (props.gitStatus?.staged.length || 0) + unstagedAll.value.length
 )
+const deleted = computed(() => [...unstagedAll.value, ...(props.gitStatus?.staged ?? [])]
+  .some(file => file.path === selectedFile.value?.path && file.status === 'deleted'))
 
 async function loadWorktreeDiff(path: string, staged: boolean) {
   const request = ++diffRequest
@@ -60,31 +64,33 @@ async function loadWorktreeDiff(path: string, staged: boolean) {
 }
 
 async function loadCommitDetail(sha: string) {
-  busy.value = true
+  const request = ++commitRequest
+  selectedCommit.value = null
   selectedFile.value = null
   try {
-    selectedCommit.value = await api<CommitDetail>(`/projects/${props.projectId}/commits/${sha}`)
+    const detail = await api<CommitDetail>(`/projects/${props.projectId}/commits/${sha}`)
+    if (request === commitRequest) selectedCommit.value = detail
   } catch (err) {
-    emit('error', err)
-  } finally {
-    busy.value = false
+    if (request === commitRequest) emit('error', err)
   }
 }
 
 watch(
-  () => [props.projectId, props.gitStatus] as const,
-  ([, st]) => {
-    if (paneMode.value === 'changes' && st) {
-      const first = st.staged[0] ? { path: st.staged[0].path, staged: true }
-        : unstagedAll.value[0] ? { path: unstagedAll.value[0].path, staged: false }
-        : null
-      if (first && (!selectedFile.value || selectedFile.value.path !== first.path || selectedFile.value.staged !== first.staged)) {
-        loadWorktreeDiff(first.path, first.staged)
-      } else if (!first) {
-        diffRequest++
-        selectedFile.value = null
-        fileDiffText.value = ''
-      }
+  [() => props.projectId, () => props.gitStatus, paneMode],
+  ([, st, pane]) => {
+    if (pane !== 'changes') { diffRequest++; return }
+    const files = [
+      ...(st?.staged ?? []).map(file => ({ path: file.path, staged: true })),
+      ...unstagedAll.value.map(file => ({ path: file.path, staged: false })),
+    ]
+    const selected = selectedFile.value
+    const next = files.find(file => file.path === selected?.path && file.staged === selected.staged)
+      ?? files.find(file => file.path === selected?.path) ?? files[0]
+    if (next) void loadWorktreeDiff(next.path, next.staged)
+    else {
+      diffRequest++
+      selectedFile.value = null
+      fileDiffText.value = ''
     }
   },
   { immediate: true },
@@ -110,8 +116,7 @@ async function stage(files: string[], all = false) {
   if (!props.canWrite || busy.value) return
   busy.value = true
   try {
-    await api(`/projects/${props.projectId}/git/stage`, 'POST', { files, all })
-    emit('statusChanged')
+    emit('statusChanged', await api<GitStatus>(`/projects/${props.projectId}/git/stage`, 'POST', { files, all }))
   } catch (err) { emit('error', err) }
   finally { busy.value = false }
 }
@@ -120,8 +125,7 @@ async function unstage(files: string[], all = false) {
   if (!props.canWrite || busy.value) return
   busy.value = true
   try {
-    await api(`/projects/${props.projectId}/git/unstage`, 'POST', { files, all })
-    emit('statusChanged')
+    emit('statusChanged', await api<GitStatus>(`/projects/${props.projectId}/git/unstage`, 'POST', { files, all }))
   } catch (err) { emit('error', err) }
   finally { busy.value = false }
 }
@@ -142,12 +146,9 @@ async function submitCommit() {
 }
 
 function switchPane(mode: 'changes' | 'commits') {
+  if (mode === paneMode.value) return
+  commitRequest++
   paneMode.value = mode
-  if (mode === 'changes' && !selectedFile.value) {
-    const staged = props.gitStatus?.staged[0]
-    const first = staged ?? unstagedAll.value[0]
-    if (first) void loadWorktreeDiff(first.path, Boolean(staged))
-  }
   if (mode === 'commits' && !selectedCommit.value && props.commits[0]) {
     loadCommitDetail(props.commits[0].sha)
   }
@@ -302,8 +303,8 @@ const statusLabel: Record<GitStatus['staged'][number]['status'], string> = {
             </span>
             <code class="mono-path">{{ selectedFile.path }}</code>
           </div>
-          <button type="button" class="btn btn-sm" @click="emit('openSource', selectedFile.path, 'WORKTREE')">
-            打开文件
+          <button v-if="!deleted" type="button" class="btn btn-sm" @click="emit('openSource', selectedFile.path, 'WORKTREE')">
+            打开工作区文件
           </button>
         </div>
         <div v-if="!fileDiffText" class="empty-box">无行级文本差异</div>

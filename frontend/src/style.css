@@ -181,7 +181,8 @@ code, pre { font-family: var(--mono); }
 .dirty-badge:hover { background: var(--hover); }
 
 .repo-settings { display: flex; justify-content: flex-end; align-items: center; gap: 8px; white-space: nowrap; position: relative; }
-.edit-inline { display: flex; gap: 6px; min-width: 0; }
+.edit-inline { display: flex; gap: 6px; min-width: 0; flex-wrap: wrap; }
+.edit-inline :is(input, select) { flex: 1 1 115px; min-width: 0; }
 .edit-inline input { min-width: 0; padding: 4px 8px; }
 
 .repo-tabs { display: flex; align-self: stretch; gap: 4px; overflow-x: auto; }
@@ -310,6 +311,12 @@ label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-w
   padding: 8px 14px; background: var(--subtle); border-bottom: 1px solid var(--border-soft); flex-wrap: wrap;
 }
 .mono-path { font-size: 12px; font-weight: 600; }
+.mono-path, .tree-name, .repo-crumbs, .commit-msg, .commit-file-block code, .commit-detail-head h3,
+.drawer-top > div, .card-title, .alert-bar, .architecture-view, .repo-crumbs button {
+  min-width: 0; max-width: 100%; overflow-wrap: anywhere; white-space: normal;
+}
+.toolbar-left, .toolbar-right, .ref-select-wrap, .code-box-head .row-gap { min-width: 0; max-width: 100%; }
+.ref-select-wrap select { min-width: 0; }
 .code-scroll { max-height: 680px; overflow: auto; background: var(--surface); }
 .code-table { margin: 0; padding: 8px 0; font-size: 12px; line-height: 1.6; }
 .code-line-row { display: flex; padding: 0 14px; }
@@ -408,12 +415,12 @@ label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-w
 .diff-line.meta { color: var(--muted); background: var(--subtle); }
 
 .commit-detail-head { padding: 14px 16px; border-bottom: 1px solid var(--border-soft); background: var(--subtle); }
-.commit-body { font-size: 12px; color: var(--muted); white-space: pre-wrap; margin-top: 6px; }
+.commit-body { font-size: 12px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; }
 .commit-meta-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 8px; font-size: 12px; color: var(--muted); }
 .commit-files-scroll { overflow-y: auto; flex: 1; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
 .commit-file-block { border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
 .commit-file-block summary {
-  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: 7px 12px; background: var(--subtle); cursor: pointer; font-size: 12px;
 }
 .plus { color: var(--green-fg); font-style: normal; font-family: var(--mono); font-weight: 600; }
@@ -465,6 +472,7 @@ label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-w
   padding: 12px 16px; border-bottom: 1px solid var(--border-soft); background: var(--subbar-bg);
 }
 .drawer-top h3 { font-size: 14px; margin-bottom: 2px; }
+.drawer-top { max-height: 25dvh; overflow-y: auto; flex: none; }
 .drawer-tabs { padding: 6px 14px; border-bottom: 1px solid var(--border-soft); }
 .drawer-body { flex: 1; min-height: 0; padding: 12px 14px; overflow: hidden auto; display: flex; flex-direction: column; gap: 16px; }
 .drawer-body-chat { overflow: hidden; }
@@ -480,7 +488,11 @@ label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-w
   position: fixed; inset: 0; background: var(--overlay);
   display: grid; place-items: center; padding: 16px; z-index: 40;
 }
-.modal-panel { width: min(520px, 96vw); }
+.modal-panel {
+  display: flex; flex-direction: column; width: min(520px, calc(100vw - 32px)); min-width: 0;
+  max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); overflow-wrap: anywhere;
+}
+.modal-panel .card-head { flex: none; }
 .modal-panel .badge-green { background: var(--accent-soft); color: var(--accent); }
 
 @media (max-width: 960px) {
@@ -501,6 +513,10 @@ label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-w
   .container { padding-inline: 14px; }
 }
 @media (max-width: 540px) {
+  .repo-title-row { flex-wrap: wrap; white-space: normal; }
+  .repo-name { overflow-wrap: anywhere; }
+  .chat-toolbar, .chat-context { flex-wrap: wrap; }
+  .chat-toolbar select { flex-basis: 100%; }
   .form-panel .grid-2 { grid-template-columns: 1fr; }
   .repo-header-inner { gap: 6px; }
   .repo-tabs button { padding-inline: 7px; }
@@ -508,7 +524,8 @@ label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-w
   .back-to-top.beside-drawer span { display: none; }
   .chat-toolbar button { padding-inline: 5px; }
 }
-@media (max-height: 460px) {
+@media (max-height: 580px) {
   .drawer-body-chat { overflow-y: auto; }
+  .drawer-chat { min-height: min-content; }
   .chat-messages { min-height: 96px; }
 }

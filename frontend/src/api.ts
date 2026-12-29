@@ -1,3 +1,9 @@
+import type { FlowGraphDiff, FlowGraphNode, FlowGraphEdge, FlowGraphSide } from './components/FlowDiffCanvas.vue'
+import type { ChecksPayload, CoverageEvaluation, CoverageReportItem, ExistingTestItem, UncoveredChangedFile } from './components/ChecksView.vue'
+
+export type { FlowGraphDiff, FlowGraphNode, FlowGraphEdge, FlowGraphSide }
+export type { ChecksPayload, CoverageEvaluation, CoverageReportItem, ExistingTestItem, UncoveredChangedFile }
+
 export interface User { id: number; username: string; role: 'admin' | 'user' | 'developer' | 'reviewer' }
 
 export type ProjectMemberAccess = 'maintainer' | 'collaborator' | 'viewer'
@@ -73,6 +79,7 @@ export interface Anchor {
 export interface TopoEdge {
   from: string; to: string; weight: number;
   evidence?: Record<string, number>; kind?: string; childColumns?: string[]; parentColumns?: string[];
+  anchors?: Anchor[]; onDelete?: string; onUpdate?: string;
 }
 
 export interface TopoL1Node {
@@ -105,9 +112,9 @@ export type DataGraphEdge = TopoEdge | (Omit<TopoEdge, 'weight'> & { kind: 'fore
 
 export interface RepoTopology {
   repoName: string; language: string; revision: string; commit: string; stats: RepoOverview['stats'];
-  l1: { nodes: TopoL1Node[]; edges: TopoEdge[] };
-  l2: Record<string, { nodes: TopoL2Node[]; edges: TopoEdge[]; externalLinks: TopoEdge[] }>;
-  l3: Record<string, { nodes: TopoL3Node[]; edges: TopoEdge[]; macroFlows: MacroFlow[] }>;
+  l1: { nodes: TopoL1Node[]; edges: TopoEdge[]; semanticEdges?: TopoEdge[] };
+  l2: Record<string, { nodes: TopoL2Node[]; edges: TopoEdge[]; semanticEdges?: TopoEdge[]; externalLinks: TopoEdge[] }>;
+  l3: Record<string, { nodes: TopoL3Node[]; edges: TopoEdge[]; semanticEdges?: TopoEdge[]; macroFlows: MacroFlow[] }>;
   dataGraph: { nodes: DataEntityNode[]; edges: DataGraphEdge[] };
 }
 
@@ -170,6 +177,7 @@ export interface FlowComparison {
   id: string; plainTitle: string; symbolName: string; moduleId: string;
   status: 'modified' | 'added' | 'deleted'; path: string;
   beforeSteps: FlowStep[]; afterSteps: FlowStep[];
+  flowGraph?: FlowGraphDiff;
 }
 
 export interface ImpactItem {
@@ -186,44 +194,63 @@ export interface ReviewRecord {
   test_notes: string; created_at: number;
 }
 
+export interface LlmMeta {
+  model?: string; promptVersion?: string; latencyMs?: number; usage?: Record<string, unknown>;
+  llmError?: string; droppedAnchorsCount?: number;
+}
+
+export interface AnalysisDiagnostics {
+  changedFileCount: number; changedFlowCount: number; impactCount: number; parseErrorFiles: number;
+  parseErrorFilePaths?: string[];
+  skippedFiles?: { path: string; reason: string }[];
+  unresolvedCallCount?: number;
+  unresolvedCalls?: { caller: string; target: string; path: string; line: number }[];
+  truncated?: boolean; truncationReason?: string;
+}
+
 export interface AnalysisSummary {
   id: number; project_id: number; created_by: number;
   task_type: 'commit_compare' | 'ai_change' | 'pull_request';
   title: string; user_prompt: string;
   base_ref: string; head_ref: string; base_sha: string; head_sha: string;
   base_tip_sha?: string;
-  status: 'completed' | 'partial';
+  parent_task_id?: number | null;
+  status: 'completed' | 'partial' | 'failed';
+  error_message?: string;
+  raw_log_source?: string;
+  missing_stages?: string | string[];
+  llm_meta?: LlmMeta;
   llm_status: 'not_requested' | 'not_configured' | 'generated' | 'failed';
   headline: string;
-  diagnostics: {
-    changedFileCount: number; changedFlowCount: number;
-    impactCount: number; parseErrorFiles: number;
-  };
+  diagnostics: AnalysisDiagnostics;
   review_count: number;
   latest_verdict: 'approved' | 'attention' | 'needs_work' | null;
   created_at: number;
 }
 
-export interface AnalysisDetail extends AnalysisSummary {
-  raw_log: string;
-  result: {
-    baseSha: string; headSha: string; headCommit: string; language: string;
-    plainSummary: {
-      mode: string; model: string; headline: string; beforeVsAfter: string;
-      riskPoints: { title: string; detail: string; anchors: Anchor[] }[];
-      testSuggestions: string[];
-      llmError?: string;
-    };
-    flowComparisons: FlowComparison[];
-    impactRadius: ImpactItem[];
-    impactTopology?: ImpactTopology;
-    architectureImpact?: { changedModules: string[]; affectedModules: string[] }
-      | { moduleId: string; title: string; files: string[]; callers: ImpactItem[] }[];
-    fileChanges: FileChange[];
-    diagnostics: AnalysisSummary['diagnostics'];
+export interface AnalysisResult {
+  baseSha: string; headSha: string; headCommit: string; language: string;
+  plainSummary: {
+    mode: string; model: string; headline: string; beforeVsAfter: string;
+    riskPoints: { title: string; detail: string; anchors: Anchor[] }[];
+    testSuggestions: string[];
+    llmError?: string;
   };
-  reviews: ReviewRecord[];
+  flowComparisons: FlowComparison[];
+  impactRadius: ImpactItem[];
+  impactTopology?: ImpactTopology;
+  architectureImpact?: { changedModules: string[]; affectedModules: string[] }
+    | { moduleId: string; title: string; files: string[]; callers: ImpactItem[] }[];
+  fileChanges: FileChange[];
+  diagnostics: AnalysisDiagnostics;
+  rawLogMeta?: { source?: string; missingStages?: string | string[] };
+  existingTests?: ExistingTestItem[];
 }
+
+export type AnalysisDetail = AnalysisSummary & { raw_log: string; reviews: ReviewRecord[] } & (
+  | { status: 'completed' | 'partial'; result: AnalysisResult }
+  | { status: 'failed'; result?: Partial<AnalysisResult> | null }
+)
 
 export interface MaintenanceNote {
   id: number; project_id: number; author_id: number; author_username: string;
@@ -288,6 +315,29 @@ export class ApiError extends Error {
   constructor(public status: number, message: string) { super(message) }
 }
 
+let unauthorizedHandler: (() => void) | null = null
+
+export function setUnauthorizedHandler(handler: (() => void) | null) {
+  unauthorizedHandler = handler
+}
+
+function errorMessage(detail: unknown) {
+  if (typeof detail === 'string' && detail) return detail
+  if (Array.isArray(detail)) {
+    const messages = detail.filter(item => typeof item?.msg === 'string').map(item => {
+      const field = Array.isArray(item.loc) ? item.loc.filter((part: string) => !['body', 'query', 'path'].includes(part)).join('.') : ''
+      let reason = item.msg
+      if (item.type === 'missing' || item.msg === 'Field required') reason = '必填项未填写'
+      else if (item.type === 'string_too_short' && item.ctx?.min_length) reason = `请至少输入 ${item.ctx.min_length} 个字符`
+      else if (item.type === 'string_too_long' && item.ctx?.max_length) reason = `最多可输入 ${item.ctx.max_length} 个字符`
+      else if (item.type === 'int_parsing') reason = '请输入整数'
+      return [field, reason].filter(Boolean).join('：')
+    })
+    if (messages.length) return '输入校验失败。' + messages.join('；')
+  }
+  return '请求未完成，请检查输入后重试。'
+}
+
 async function apiResponse(path: string, method = 'GET', body?: unknown): Promise<Response> {
   let response: Response
   try {
@@ -298,8 +348,9 @@ async function apiResponse(path: string, method = 'GET', body?: unknown): Promis
     })
   } catch { throw new ApiError(0, '无法连接服务，请检查后端是否正在运行。') }
   if (!response.ok) {
+    if (response.status === 401 && path.split('?')[0] !== '/auth/login') unauthorizedHandler?.()
     const data = await response.json().catch(() => ({}))
-    throw new ApiError(response.status, typeof data.detail === 'string' ? data.detail : '请求未完成，请检查输入后重试。')
+    throw new ApiError(response.status, errorMessage(data?.detail))
   }
   return response
 }
@@ -315,4 +366,32 @@ export async function readPdf(path: string): Promise<Blob> {
     throw new ApiError(response.status, '服务未返回 PDF 文档。')
   }
   return response.blob()
+}
+
+function downloadName(disposition: string) {
+  const encoded = /(?:^|;)\s*filename\*\s*=\s*"?UTF-8'[^']*'([^";]+)/i.exec(disposition)
+  if (encoded) {
+    try { return decodeURIComponent(encoded[1].trim()) } catch { /* try the plain filename */ }
+  }
+  const plain = /(?:^|;)\s*filename\s*=\s*(?:"([^"]+)"|([^;]+))/i.exec(disposition)
+  return (plain?.[1] || plain?.[2])?.trim()
+}
+
+export async function downloadBlob(path: string, fallbackFilename = 'download'): Promise<void> {
+  const response = await apiResponse(path)
+  const link = document.createElement('a')
+  link.download = downloadName(response.headers.get('Content-Disposition') ?? '') || fallbackFilename
+  link.href = URL.createObjectURL(await response.blob())
+  try {
+    document.body.append(link)
+    link.click()
+  } finally {
+    link.remove()
+    URL.revokeObjectURL(link.href)
+  }
+}
+
+export function exportAnalysis(projectId: number, taskId: number, format: 'markdown' | 'json'): Promise<void> {
+  return downloadBlob(`/projects/${projectId}/analyses/${taskId}/export?format=${format}`,
+    `analysis-${taskId}.${format === 'markdown' ? 'md' : 'json'}`)
 }
