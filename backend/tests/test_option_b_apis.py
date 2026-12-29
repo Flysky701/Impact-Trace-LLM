@@ -71,7 +71,8 @@ def test_sqlite_migrates_old_analysis_and_normalizes_legacy_result(tmp_path):
             INSERT INTO analysis_tasks VALUES (
                 7, 1, 1, 'commit_compare', '旧报告', '', '旧记录', 'v1', 'v2', 'abc', 'def',
                 'partial', 'not_requested',
-                '{"fileChanges":[{"path":"a.py"}],"diagnostics":{"parseErrorFilePaths":["a.py"]}}', 123
+                '{"fileChanges":[{"path":"a.py"}],"diagnostics":{"parseErrorFilePaths":["a.py"],
+                  "unresolvedCalls":[{"caller":"run","target":"external","path":"a.py","line":3}]}}', 123
             );
         """)
     url = f"sqlite:///{path.as_posix()}"
@@ -105,6 +106,7 @@ def test_sqlite_migrates_old_analysis_and_normalizes_legacy_result(tmp_path):
             diag = detail["diagnostics"]
             assert diag == detail["result"]["diagnostics"] and diag.keys() == DIAGNOSTICS
             assert diag["parseErrorFiles"] == diag["changedFileCount"] == 1
+            assert diag["unresolvedCalls"][0]["revision"] == "head"
             assert "existingTests" not in json.loads(task.result_json)
     finally:
         engine.dispose()
@@ -152,6 +154,25 @@ def test_export_is_offline_redacted_and_includes_reviews_and_checks(client, proj
                 assert report["explanation"][key] == task["llm_meta"][key]
     assert client.get(route + "/export?format=pdf").status_code == 422
     model.assert_not_called()
+
+
+@pytest.mark.parametrize("task_type", ["commit_compare", "pull_request"])
+def test_coverage_includes_uncovered_line_beyond_diff_preview(client, project_url, repository, task_type):
+    repo, _, base = repository
+    (repo / "large.py").write_text("".join(f"item_{n} = {n}\n" for n in range(1, 101)), encoding="utf-8")
+    git.git(repo, "add", "large.py")
+    git.git(repo, "commit", "-qm", "Add one hundred executable lines")
+    route, task = analyze(client, project_url, task_type=task_type, base_ref=base, head_ref="HEAD")
+    change, = task["result"]["fileChanges"]
+    assert change["diffTruncated"] is True and "item_100" not in change["diff"]
+    assert change["changedHeadLines"] == list(range(1, 101))
+    content = {"files": {"large.py": {"executed_lines": list(range(1, 100)), "missing_lines": [100]}}}
+    client.post(project_url + "/coverage", json={"revision": "HEAD", "content": json.dumps(content)}).raise_for_status()
+    coverage = client.get(route + "/checks").json()["coverage"]
+    assert (coverage["changedExecutableCount"], coverage["changedCoveredCount"], coverage["changedLineRate"]) == (
+        100, 99, 99.0,
+    )
+    assert coverage["uncoveredFiles"][0]["uncoveredChangedLines"] == [100]
 
 
 def test_coverage_import_and_five_check_states(client, app, project_url, repository):
@@ -213,6 +234,8 @@ def test_coverage_import_and_five_check_states(client, app, project_url, reposit
     assert matched["status"] == "matched" and matched["report"] == item
     assert matched["changedLineRate"] == 0 and matched["changedExecutableCount"] == 1
     assert matched["uncoveredFiles"][0]["uncoveredChangedLines"] == [2]
+    snapshot, _ = analyze(client, project_url, base_ref="HEAD", head_ref="WORKTREE")
+    assert client.get(snapshot + "/checks").json()["coverage"]["status"] == "not_applicable"
     assert client.get(endpoint).json() == reports[::-1]
     with app.state.sessions() as db:
         files = json.loads(db.get(CoverageReport, item["id"]).payload_json)
@@ -290,6 +313,11 @@ def test_static_failure_saved_after_ref_validation_and_retried(client, project_u
     assert failed["diagnostics"].keys() == DIAGNOSTICS and failed["existingTests"] == []
     assert client.post(route + "/explain").status_code == 409
     model.assert_not_called()
+    login(client, "review")
+    denied = client.post(route + "/reviews", json=REVIEW)
+    assert denied.status_code == 400
+    assert denied.json()["detail"] == "分析失败的任务不能提交审核结论，请先重新分析。"
+    login(client)
     child = client.post(route + "/retry", json={"use_llm": True})
     assert child.status_code == 201
     assert child.json()["parent_task_id"] == failed["id"] and child.json()["status"] == "completed"
@@ -330,6 +358,7 @@ def test_explain_only_updates_llm_and_persists_failure_and_recovery(client, proj
         assert pack["changedFiles"][0]["diff"] == result["fileChanges"][0]["diff"]
         assert pack["existingTests"] == result["existingTests"]
         assert client.get(route).json() == recovered and model.call_count == 2
+        assert client.get(route + "/checks").json()["suggestedTests"] == ["验证返回值"]
         for detail in (failed, recovered):
             for key in result.keys() - {"plainSummary", "status", "llmStatus"}:
                 assert detail["result"][key] == result[key]
@@ -358,6 +387,24 @@ def test_review_during_model_call_also_freezes_snapshot(client, app, project_url
     frozen = client.get(route).json()
     assert frozen["review_count"] == 1 and frozen["result"] == task["result"]
     assert frozen["llm_status"] == "not_requested"
+
+
+def test_reviewer_can_edit_project_notes_but_viewer_cannot(client, project_url):
+    url = project_url + "/notes"
+    note = {"title": "原文", "content": "待确认", "target_type": "line", "target_label": "函数",
+            "target_key": "sample.py::2", "file_path": "sample.py", "line_number": 2}
+    login(client, "review")
+    saved = client.post(url, json=note).json()
+    path = f"{url}/{saved['id']}"
+    assert client.patch(path, json={"content": " "}).status_code == 422
+    edits = {"title": "核对返回值", "content": "检查边界", "kind": "issue"}
+    assert client.patch(path, json=edits).json() == saved | edits
+    login(client)
+    assert client.put(project_url + "/members", json={"user_id": 2, "access_level": "viewer"}).status_code == 200
+    login(client, "review")
+    assert client.get(url).json() == [saved | edits]
+    assert client.patch(path, json={"title": "替换"}).status_code == 403
+    assert client.delete(path).status_code == 403
 
 
 def test_developer_reviewer_and_viewer_permissions(client, project_url, model):

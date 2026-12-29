@@ -163,8 +163,8 @@ const nodes = computed(() => {
 })
 
 const edges = computed(() => {
-  if (mode.value === 'data') return topology.value?.dataGraph.edges ?? []
-  const graph = components.value ?? subgraph.value ?? topology.value?.l1
+  const graph = mode.value === 'data' ? topology.value?.dataGraph
+    : components.value ?? subgraph.value ?? topology.value?.l1
   return graph?.semanticEdges?.length ? graph.semanticEdges : graph?.edges ?? []
 })
 

@@ -53,7 +53,7 @@ export interface Source { revision: string; path: string; content: string }
 export interface FileChange {
   path: string; status: 'added' | 'modified' | 'deleted' | 'renamed' | 'untracked';
   additions: number; deletions: number; diff: string;
-  oldPath?: string; diffTruncated?: boolean; binary?: boolean;
+  oldPath?: string; diffTruncated?: boolean; changedHeadLines?: number[]; binary?: boolean;
 }
 
 export interface CommitDetail {
@@ -115,7 +115,7 @@ export interface RepoTopology {
   l1: { nodes: TopoL1Node[]; edges: TopoEdge[]; semanticEdges?: TopoEdge[] };
   l2: Record<string, { nodes: TopoL2Node[]; edges: TopoEdge[]; semanticEdges?: TopoEdge[]; externalLinks: TopoEdge[] }>;
   l3: Record<string, { nodes: TopoL3Node[]; edges: TopoEdge[]; semanticEdges?: TopoEdge[]; macroFlows: MacroFlow[] }>;
-  dataGraph: { nodes: DataEntityNode[]; edges: DataGraphEdge[] };
+  dataGraph: { nodes: DataEntityNode[]; edges: DataGraphEdge[]; semanticEdges?: DataGraphEdge[] };
 }
 
 export interface ImpactTopology {
@@ -204,7 +204,7 @@ export interface AnalysisDiagnostics {
   parseErrorFilePaths?: string[];
   skippedFiles?: { path: string; reason: string }[];
   unresolvedCallCount?: number;
-  unresolvedCalls?: { caller: string; target: string; path: string; line: number }[];
+  unresolvedCalls?: ChecksPayload['diagnostics']['unresolvedCalls'];
   truncated?: boolean; truncationReason?: string;
 }
 

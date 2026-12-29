@@ -7,7 +7,7 @@ import {
 import { createProjectChatCache, loadProjectChats, projectChatCacheKey, refreshProjectChats, runChatAction } from '../projectChats'
 
 const props = withDefaults(defineProps<{
-  projectId: number; userId?: number; focus: DrawerFocus; notes: MaintenanceNote[]; canWrite?: boolean
+  projectId: number; userId?: number; focus: DrawerFocus; notes: MaintenanceNote[]; canManageNotes?: boolean
 }>(), { userId: 0 })
 const emit = defineEmits<{ close: []; clearFocus: []; openAnchor: [anchor: Anchor, revision: string]; notesChanged: [] }>()
 
@@ -53,14 +53,21 @@ watch([messageLog, () => chat.value.activeThread?.id, () => chat.value.activeThr
 let noteLink = 0
 
 const showNoteForm = ref(false)
+const editingNoteId = ref<number | null>(null)
 const savingNote = ref(false)
 const noteError = ref('')
 const noteForm = reactive({ kind: 'issue' as MaintenanceNote['kind'], title: '', content: '' })
 
+function setNoteForm(open: boolean, note?: MaintenanceNote) {
+  showNoteForm.value = open
+  editingNoteId.value = note?.id ?? null
+  noteError.value = ''
+  Object.assign(noteForm, { kind: note?.kind ?? 'issue', title: note?.title ?? '', content: note?.content ?? '' })
+}
+
 watch(() => props.focus, () => {
   noteLink++
-  showNoteForm.value = false; noteError.value = ''
-  Object.assign(noteForm, { kind: 'issue', title: '', content: '' })
+  setNoteForm(false)
   scope.value = globalFocus.value ? 'all' : 'related'
 }, { immediate: true })
 
@@ -129,7 +136,7 @@ function ask(preset?: string) {
 }
 
 async function saveNote(action: () => Promise<unknown>) {
-  if (!props.canWrite || savingNote.value) return
+  if (!props.canManageNotes || savingNote.value) return
   const focus = props.focus
   savingNote.value = true; noteError.value = ''
   try {
@@ -145,22 +152,21 @@ async function saveNote(action: () => Promise<unknown>) {
 function submitNote() {
   if (!noteForm.title.trim() || !noteForm.content.trim()) return
   const focus = props.focus
+  const fields = { kind: noteForm.kind, title: noteForm.title.trim(), content: noteForm.content.trim() }
   void saveNote(async () => {
-    await api(`/projects/${props.projectId}/notes`, 'POST', {
+    const url = `/projects/${props.projectId}/notes`
+    if (editingNoteId.value != null) {
+      await api(`${url}/${editingNoteId.value}`, 'PATCH', fields)
+    } else await api(url, 'POST', {
+      ...fields,
       target_type: focus.targetType === 'pr' ? 'symbol' : focus.targetType,
       target_key: focus.targetKey.slice(0, 300),
       target_label: focus.title.slice(0, 200),
-      kind: noteForm.kind,
-      title: noteForm.title.trim(),
-      content: noteForm.content.trim(),
       file_path: primaryPath.value,
       line_number: primaryLine.value,
       task_id: focus.taskId ?? null,
     })
-    if (focus === props.focus) {
-      noteForm.title = ''; noteForm.content = ''
-      showNoteForm.value = false
-    }
+    if (focus === props.focus) setNoteForm(false)
   })
 }
 
@@ -271,7 +277,7 @@ async function openNote(note: MaintenanceNote) {
       <section v-else class="drawer-block" aria-label="问题批注">
         <div class="row-between">
           <h4 class="block-label">批注（{{ shownNotes.length }}）</h4>
-          <button v-if="canWrite" type="button" class="btn btn-sm" @click="showNoteForm = !showNoteForm">{{ showNoteForm ? '收起' : '+ 新建批注' }}</button>
+          <button v-if="canManageNotes" type="button" class="btn btn-sm" :disabled="savingNote" @click="setNoteForm(!showNoteForm)">{{ showNoteForm ? '收起' : '+ 新建批注' }}</button>
         </div>
         <div class="row-between">
           <div class="pill-group" aria-label="批注范围">
@@ -280,7 +286,7 @@ async function openNote(note: MaintenanceNote) {
           </div>
           <label class="check-inline"><input v-model="onlyOpen" type="checkbox" />仅看未解决</label>
         </div>
-        <form v-if="showNoteForm && canWrite" class="stack-sm" aria-label="新建批注" @submit.prevent="submitNote">
+        <form v-if="showNoteForm && canManageNotes" class="stack-sm" :aria-label="editingNoteId ? '编辑批注' : '新建批注'" @submit.prevent="submitNote">
           <label>类型<select v-model="noteForm.kind" name="noteKind">
             <option v-for="(label, kind) in kinds" :key="kind" :value="kind">{{ label }}</option>
           </select></label>
@@ -300,7 +306,8 @@ async function openNote(note: MaintenanceNote) {
             <small class="muted">{{ note.author_username }} · {{ note.resolved ? '已解决' : '未解决' }}</small>
             <button v-if="note.file_path" class="code-chip" type="button" @click="openNote(note)">{{ note.file_path }}{{ note.line_number ? `:L${note.line_number}` : '' }}</button>
           </div>
-          <div v-if="canWrite" class="row-gap">
+          <div v-if="canManageNotes" class="row-gap">
+            <button class="btn btn-sm" type="button" :disabled="savingNote" @click="setNoteForm(true, note)">编辑批注</button>
             <button class="btn btn-sm" type="button" :disabled="savingNote" @click="resolveNote(note)">{{ note.resolved ? '重新打开' : '标记已解决' }}</button>
             <button class="btn btn-sm" type="button" :disabled="savingNote" @click="deleteNote(note)">删除</button>
           </div>

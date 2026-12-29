@@ -60,7 +60,7 @@ export interface ChecksPayload {
     parseErrorFilePaths: string[]
     skippedFiles: { path: string; reason: string }[]
     unresolvedCallCount: number
-    unresolvedCalls: { caller: string; target: string; path: string; line: number }[]
+    unresolvedCalls: { caller: string; target: string; path: string; line: number; revision?: 'base' | 'head' }[]
     truncated: boolean
     truncationReason?: string
   }
@@ -75,6 +75,7 @@ import { computed, reactive, ref, watch } from 'vue'
 
 const props = defineProps<{
   checks: ChecksPayload | null
+  taskStatus?: 'completed' | 'partial' | 'failed'
   loading?: boolean
   canImportCoverage?: boolean
   importing?: boolean
@@ -102,8 +103,8 @@ const diagnostics = computed(() => props.checks?.diagnostics)
 const canEvaluateChanges = computed(() => coverage.value?.status === 'matched' || coverage.value?.status === 'partial')
 const uncoveredFiles = computed(() => coverage.value?.uncoveredFiles.filter(file => file.uncoveredChangedLines.length) ?? [])
 
-function formatRate(value: number | null) {
-  return value === null ? '—' : `${value.toFixed(1)}%`
+function formatRate(value: number | null | undefined) {
+  return value == null ? '—' : `${value.toFixed(1)}%`
 }
 
 const metrics = computed(() => {
@@ -113,10 +114,6 @@ const metrics = computed(() => {
   const source = aligned ? c.report : null
   const changed = canEvaluateChanges.value && c.changedExecutableCount > 0
 
-  function overallRate(value: number | null) {
-    return aligned && (value !== 0 || canEvaluateChanges.value) ? formatRate(value) : '—'
-  }
-
   return [
     {
       label: '变更可执行行覆盖率',
@@ -124,11 +121,11 @@ const metrics = computed(() => {
       detail: changed ? `${c.changedCoveredCount} / ${c.changedExecutableCount} 行` : '',
     },
     {
-      label: '整体行覆盖率', value: overallRate(c.overallLineRate),
+      label: '整体行覆盖率', value: formatRate(aligned ? c.overallLineRate : null),
       detail: source ? `${source.lines_covered} / ${source.lines_valid} 行` : '',
     },
     {
-      label: '整体分支覆盖率', value: overallRate(c.overallBranchRate),
+      label: '整体分支覆盖率', value: formatRate(aligned ? c.overallBranchRate : null),
       detail: aligned && c.overallBranchRate === null ? '无分支数据'
         : source ? `${source.branches_covered} / ${source.branches_valid} 个分支` : '',
     },
@@ -149,7 +146,9 @@ const counts = computed(() => {
 
 const callsOpen = ref(false)
 const importOpen = ref(false)
-const defaultSha = computed(() => props.defaultRevision || props.checks?.head_sha || '')
+const worktree = computed(() => [props.checks?.head_sha, props.defaultRevision].some(sha => sha?.trim().toUpperCase() === 'WORKTREE'))
+const mayImport = computed(() => props.canImportCoverage && !worktree.value)
+const defaultSha = computed(() => worktree.value ? '' : props.defaultRevision || props.checks?.head_sha || '')
 const form = reactive({ revision: defaultSha.value, source_name: '', scope: '', format: 'auto' as ImportFormat, content: '' })
 const loadedFile = ref('')
 const reading = ref(false)
@@ -179,7 +178,7 @@ function readFile(event: Event) {
 }
 
 function submitCoverage() {
-  if (props.importing || reading.value) return
+  if (!mayImport.value || props.importing || reading.value) return
   const revision = form.revision.trim()
   const content = form.content.trim()
   if (!revision || !content) {
@@ -204,7 +203,7 @@ function submitCoverage() {
           <h2 class="card-title">任务 #{{ checks.task_id }}</h2>
           <code class="sha-chip" :title="checks.base_sha">{{ checks.base_sha.slice(0, 7) }}</code>
           <span class="muted" aria-label="比较至">→</span>
-          <code class="sha-chip" :title="checks.head_sha">{{ checks.head_sha.slice(0, 7) }}</code>
+          <code class="sha-chip" :title="checks.head_sha">{{ worktree ? 'WORKTREE' : checks.head_sha.slice(0, 7) }}</code>
         </div>
         <div class="row-gap muted">
           <span v-for="count in counts.slice(0, 3)" :key="count.label">{{ count.label }} <strong>{{ count.value }}</strong></span>
@@ -215,18 +214,20 @@ function submitCoverage() {
         <header class="card-head">
           <div class="row-gap">
             <h3 class="card-title">覆盖率</h3>
-            <span class="badge" :class="statuses[coverage.status].badge">
+            <span v-if="worktree" class="badge badge-blue">不适用</span>
+            <span v-else class="badge" :class="statuses[coverage.status].badge">
               {{ coverage.statusLabel.trim() || statuses[coverage.status].label }}
             </span>
           </div>
-          <button v-if="canImportCoverage" type="button" class="btn btn-sm" :aria-expanded="importOpen" @click="importOpen = !importOpen">
+          <button v-if="mayImport" type="button" class="btn btn-sm" :aria-expanded="importOpen" @click="importOpen = !importOpen">
             {{ importOpen ? '收起导入表单' : '导入覆盖率报告' }}
           </button>
         </header>
         <div class="pad-md stack-md">
           <div class="stack-sm">
-            <p v-if="coverage.reason">{{ coverage.reason }}</p>
-            <p v-if="coverage.status === 'not_imported'" class="muted">
+            <p v-if="!worktree && coverage.reason">{{ coverage.reason }}</p>
+            <p v-if="worktree" class="muted">工作区预审快照不支持绑定覆盖率报告，请基于固定提交 SHA 或 PR 导入。</p>
+            <p v-else-if="coverage.status === 'not_imported'" class="muted">
               尚未导入覆盖率报告。请导入目标提交的 Cobertura XML 或 Coverage.py / Vitest JSON 报告。
             </p>
             <div v-else-if="coverage.status === 'revision_mismatch'" class="alert-bar danger stack-sm" role="alert">
@@ -245,7 +246,7 @@ function submitCoverage() {
             </div>
           </div>
 
-          <template v-if="canImportCoverage">
+          <template v-if="mayImport">
             <p v-if="importError" class="alert-bar danger" role="alert">{{ importError }}</p>
             <form v-if="importOpen" class="stack-sm import-form" aria-label="导入覆盖率报告" @submit.prevent="submitCoverage">
               <div class="grid-4">
@@ -362,6 +363,7 @@ function submitCoverage() {
               <dd>{{ count.value }}</dd>
             </div>
           </dl>
+          <p v-if="taskStatus === 'failed'" class="alert-bar danger" role="alert">分析失败，静态分析未完成，请重新分析。</p>
           <p v-if="diagnostics.truncated" class="alert-bar warning" role="alert">
             影响传播已截断。{{ diagnostics.truncationReason || '已达到传播深度或条目数量上限。' }}
           </p>
@@ -388,14 +390,15 @@ function submitCoverage() {
               <p v-if="!diagnostics.unresolvedCalls.length" class="muted">未提供调用位置。</p>
               <div v-for="(call, index) in diagnostics.unresolvedCalls" :key="index" class="row-between">
                 <code>{{ call.caller }} → {{ call.target }}</code>
+                <span class="badge">{{ call.revision === 'base' ? '旧版' : '新版' }}</span>
                 <button type="button" class="code-chip"
-                  @click="emit('openSource', { path: call.path, line: call.line, revision: 'head', label: `${call.caller} -> ${call.target}` })">
+                  @click="emit('openSource', { path: call.path, line: call.line, revision: call.revision || 'head', label: `${call.caller} -> ${call.target}` })">
                   {{ call.path }}:L{{ call.line }}
                 </button>
               </div>
             </template>
           </div>
-          <p v-else-if="!diagnostics.parseErrorFiles && !diagnostics.parseErrorFilePaths.length && !diagnostics.skippedFiles.length && !diagnostics.truncated" class="muted">
+          <p v-else-if="taskStatus !== 'failed' && !diagnostics.parseErrorFiles && !diagnostics.parseErrorFilePaths.length && !diagnostics.skippedFiles.length && !diagnostics.truncated" class="muted">
             静态分析已完成，无解析失败、跳过文件、未解析动态调用或传播截断。
           </p>
         </div>

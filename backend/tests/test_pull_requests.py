@@ -21,7 +21,7 @@ def test_pull_request_freezes_merge_base_files_and_review(client, repository):
     (repo / "logic" / "rules.py").unlink()
     (repo / "blob.bin").write_bytes(b"a\0c")
     (repo / "settings.toml").write_text("enabled = true\n", encoding="utf-8")
-    (repo / "added long.txt").write_text("x" * (git.MAX_PR_DIFF_CHARS + 100), encoding="utf-8")
+    (repo / "added long.txt").write_text("x" * (git.MAX_PR_DIFF_CHARS + 100) + "\nlast\n", encoding="utf-8")
     git.git(repo, "mv", "old name.md", "新文件.md")
     git.git(repo, "add", "-A")
     link_blob = git.git(repo, "hash-object", "-w", "settings.toml").decode().strip()
@@ -57,7 +57,11 @@ def test_pull_request_freezes_merge_base_files_and_review(client, repository):
     assert files["blob.bin"]["binary"] is True
     assert files["settings.toml"]["status"] == "added"
     assert "+enabled = true" in files["settings.toml"]["diff"]
+    assert files["settings.toml"]["diffTruncated"] is False
+    assert files["settings.toml"]["changedHeadLines"] == [1]
     assert files["added long.txt"]["diffTruncated"] is True
+    assert files["added long.txt"]["changedHeadLines"] == [1, 2]
+    assert files["blob.bin"]["changedHeadLines"] == files["logic/rules.py"]["changedHeadLines"] == []
     assert files["新文件.md"]["status"] == "renamed"
     assert files["新文件.md"]["oldPath"] == "old name.md"
     assert files["logic/rules.py"]["status"] == "deleted"

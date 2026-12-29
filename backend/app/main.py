@@ -132,6 +132,9 @@ class NoteInput(BaseModel):
 
 
 class NoteUpdate(BaseModel):
+    kind: Literal["issue", "pitfall", "refactor", "note"] | None = None
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    content: str | None = Field(default=None, min_length=1, max_length=4000)
     resolved: bool | None = None
     file_path: str | None = Field(default=None, max_length=500)
     line_number: int | None = Field(default=None, ge=0)
@@ -283,7 +286,11 @@ def normalized_diagnostics(result):
         "unresolvedCallCount": len(raw.get("unresolvedCalls") or []),
         "unresolvedCalls": [], "truncated": False, "truncationReason": "",
     }
-    return defaults | {key: value for key, value in raw.items() if value is not None}
+    diagnostics = defaults | {key: value for key, value in raw.items() if value is not None}
+    diagnostics["unresolvedCalls"] = [
+        {"revision": "head", **call} for call in diagnostics["unresolvedCalls"] if isinstance(call, dict)
+    ]
+    return diagnostics
 
 
 def task_result(task):
@@ -1176,6 +1183,8 @@ def create_app(settings=None):
     @app.post("/api/projects/{project_id}/analyses/{task_id}/reviews", status_code=201)
     def create_review(data: ReviewInput, project=Depends(project_access),
                       user=Depends(project_contributor), task=Depends(project_task), db=Depends(db_session)):
+        if task.status == "failed":
+            raise HTTPException(status_code=400, detail="分析失败的任务不能提交审核结论，请先重新分析。")
         if user.role == "developer":
             raise HTTPException(403, "开发者不可自审，请由审核者提交审核记录。")
         if task.task_type == "pull_request" and task.created_by == user.id:
@@ -1252,6 +1261,14 @@ def create_app(settings=None):
         note = db.get(MaintenanceNote, note_id)
         if not note or note.project_id != project.id:
             raise HTTPException(404, "维护便签不存在。")
+        if data.kind is not None:
+            note.kind = data.kind
+        if data.title is not None:
+            note.title = data.title.strip()
+        if data.content is not None:
+            note.content = data.content.strip()
+        if not note.title or not note.content:
+            raise HTTPException(422, "便签标题与内容不能为空。")
         if data.resolved is not None:
             note.resolved = int(data.resolved)
         if data.file_path is not None:

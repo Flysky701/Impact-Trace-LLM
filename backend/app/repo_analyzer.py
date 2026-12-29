@@ -222,9 +222,9 @@ def load_snapshot(repo: Path, revision: str = "HEAD") -> tuple[str, dict, dict]:
     return lang, profile, _snapshot_for_profile(repo, revision, lang, profile)
 
 
-def _snapshot_for_profile(repo, revision, lang, profile):
+def _snapshot_for_profile(repo, revision, lang, profile, *, side="head"):
     if lang == "kotlin":
-        snap = code_graph.snapshot(repo, revision, profile)
+        snap = code_graph.snapshot(repo, revision, profile, side=side)
         sources = snap.get("_sources", {})
         # Enrich top orchestrator functions with parsed statement flows so storylines work out-of-the-box!
         prod_funcs = [
@@ -255,7 +255,7 @@ def _snapshot_for_profile(repo, revision, lang, profile):
         }
         return snap
 
-    return python_graph.snapshot_python(repo, revision)
+    return python_graph.snapshot_python(repo, revision, side=side)
 
 
 def _plain_table_name(raw: str) -> str:
@@ -474,14 +474,26 @@ def build_plain_overview(repo_name: str, language: str, profile: dict, snap: dic
     return overview, valid_paths, llm_pack
 
 
-def _unified_hunk(old_text: str, new_text: str, path: str, max_lines: int = 80) -> str:
-    diff_lines = list(difflib.unified_diff(
-        old_text.splitlines(), new_text.splitlines(),
-        fromfile=f"a/{path}", tofile=f"b/{path}", lineterm="", n=2,
-    ))
-    if len(diff_lines) > max_lines:
-        return "\n".join(diff_lines[:max_lines]) + f"\n... 其余 {len(diff_lines) - max_lines} 行差异已折叠，可点击源码锚点查看全文 ..."
-    return "\n".join(diff_lines)
+def _file_change(change, old_sources, new_sources, max_lines=80):
+    path = change["path"]
+    if "diff" in change:
+        # PRs use Git's own hunks, including renamed files and non-parser languages.
+        diff_lines = change["diff"].split("\n")
+        lines = change.get("changedHeadLines")
+        if lines is None:
+            lines = sorted(set(git.added_lines(change["diff"])))
+    else:
+        diff_lines = list(difflib.unified_diff(
+            old_sources.get(path, "").splitlines(), new_sources.get(path, "").splitlines(),
+            fromfile=f"a/{path}", tofile=f"b/{path}", lineterm="", n=2,
+        ))
+        lines = [line for start, end in change["after"] for line in range(start, end + 1)]
+    folded = len(diff_lines) - max_lines
+    diff = "\n".join(diff_lines[:max_lines])
+    if folded > 0:
+        diff += f"\n... 其余 {folded} 行差异已折叠，可点击源码锚点查看全文 ..."
+    return {**change, "diff": diff, "diffTruncated": bool(change.get("diffTruncated") or folded > 0),
+            "changedHeadLines": lines}
 
 
 def _control_flow(symbol, revision, sha):
@@ -776,7 +788,7 @@ def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
         old_sources, new_sources = raw["sources"]["before"], raw["sources"]["after"]
         changes = raw["changes"]
     else:
-        before_snap = _snapshot_for_profile(repo, base_ref, old_language, old_profile)
+        before_snap = _snapshot_for_profile(repo, base_ref, old_language, old_profile, side="base")
         after_snap = _snapshot_for_profile(repo, head_ref, lang, profile)
         old_sources = before_snap.pop("_sources")
         new_sources = after_snap.pop("_sources")
@@ -866,15 +878,8 @@ def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
 
     impacts, related_tests, truncation = _impact_radius(old_syms, new_syms, changed_pairs)
 
-    file_changes = pull_request_files
-    if file_changes is None:
-        file_changes = []
-        for change in changes[:40]:
-            path = change["path"]
-            file_changes.append({
-                **change,
-                "diff": _unified_hunk(old_sources.get(path, ""), new_sources.get(path, ""), path),
-            })
+    file_changes = [_file_change(change, old_sources, new_sources)
+                    for change in (pull_request_files if pull_request_files is not None else changes[:40])]
 
     touched_mods = sorted({(after_s or before_s)["module"] for before_s, after_s, _ in changed_pairs if not (after_s or before_s).get("test")})
     if not changes:
@@ -949,7 +954,11 @@ def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
     snapshots = (before_snap, after_snap)
     errors = sorted({p for snap in snapshots for p in snap["parseErrorFilePaths"]})
     skipped_files = sorted({(s["path"], s["reason"]) for snap in snapshots for s in snap["skippedFiles"]})
-    unresolved = [c for snap in snapshots for c in snap["unresolvedCalls"]]
+    # Identical locations in both revisions should open the head snapshot.
+    unresolved = list({
+        (call["path"], call["line"], call["caller"], call["target"]): call
+        for snap in snapshots for call in snap["unresolvedCalls"]
+    }.values())
     task_status = "partial" if errors or skipped_files or truncation or llm_status == "failed" else "completed"
     return {
         "baseSha": before_snap["commit"],

@@ -211,6 +211,20 @@ def test_diff_tracks_both_hunk_counts_and_handles_header_like_source():
     }
 
 
+def test_explicit_head_lines_override_previews_and_legacy_truncation_uses_complete_counts():
+    preview = "@@ -0,0 +1,4 @@\n+one"
+    assert extract_changed_head_lines([
+        {"path": "new.py", "diff": preview, "changedHeadLines": [4, 2, 4, True, -1, 0, 3.5, "3"]},
+        {"path": "empty.py", "diff": preview, "changedHeadLines": [], "after": [[1, 4]]},
+        {"path": "pr.py", "status": "added", "diffTruncated": True, "diff": preview, "additions": 4},
+        {"path": "new_without_count.py", "status": "added", "diffTruncated": True,
+         "diff": preview, "after": [[1, 4]]},
+        {"path": "old.py", "diff": preview + "\n... 其余 3 行差异已折叠，可点击源码锚点查看全文 ...",
+         "after": [[1, 4]]},
+    ]) == {"new.py": [2, 4], "pr.py": [1, 2, 3, 4], "new_without_count.py": [1, 2, 3, 4],
+           "old.py": [1, 2, 3, 4]}
+
+
 SHA = "abcde1234567890" + "f" * 25
 CHANGES = [{"path": "backend/app/main.py", "after": [[2, 5]]}]
 
@@ -227,7 +241,7 @@ def report(revision=SHA, *, created=1, number=1):
 
 @pytest.mark.parametrize("head,revisions,status", [
     (SHA, [], "not_imported"), (SHA, ["xxx", "WORKTREE", ""], "revision_mismatch"),
-    ("WORKTREE", [SHA], "revision_mismatch"), ("", [SHA], "revision_mismatch"),
+    ("", [SHA], "revision_mismatch"),
     (SHA, [SHA[:6]], "revision_mismatch"), ("nonhex_1234", ["nonhex_"], "revision_mismatch"),
 ])
 def test_unavailable_coverage_is_not_zero(head, revisions, status):
@@ -242,6 +256,14 @@ def test_unavailable_coverage_is_not_zero(head, revisions, status):
         assert result["report"] == {k: v for k, v in reports[-1].items() if k != "files"}
     else:
         assert result["report"] is None
+
+
+@pytest.mark.parametrize("head,reports", [("WORKTREE", []), ("  workTree ", [report()])])
+def test_worktree_never_binds_a_report(head, reports):
+    result = evaluate_task_coverage(head, CHANGES, reports)
+    assert result["status"] == "not_applicable"
+    assert result["reason"] == "工作区预审无固定提交 SHA，不绑定覆盖率报告。"
+    assert result["report"] is result["overallLineRate"] is result["changedLineRate"] is None
 
 
 @pytest.mark.parametrize("head,revision", [(SHA, SHA.upper()), (SHA[:7], SHA), (SHA, SHA[:8].upper())])

@@ -342,10 +342,9 @@ def connect_python(snapshot_data: dict) -> None:
             call["resolution"] = "candidate" if call["targets"] else "unresolved"
 
     snapshot_data["importEdges"] = import_edges
-    code_graph.record_diagnostics(snapshot_data)
 
 
-def snapshot_python(repo: Path, revision: str) -> dict:
+def snapshot_python(repo: Path, revision: str, *, side="head") -> dict:
     working = revision == "WORKTREE"
     sha = git.resolve_revision(repo, "HEAD" if working else revision)
     entries = None if working else code_graph.tree_entries(repo, sha)
@@ -372,6 +371,7 @@ def snapshot_python(repo: Path, revision: str) -> dict:
         "_sources": sources,
     }
     connect_python(data)
+    code_graph.record_diagnostics(data, side)
     production = [f for f in parsed_files if not f["test"]]
     data["metrics"] = {
         "files": len(production),

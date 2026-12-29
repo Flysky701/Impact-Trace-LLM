@@ -389,9 +389,7 @@ def _data_graph(files):
                 if fk.get("onDelete"):
                     edge["onDelete"] = fk["onDelete"]
                 edges.append(edge)
-    # Keep the original shape for relations without an explicit delete rule.
-    legacy = [e if "onDelete" in e else {k: v for k, v in e.items() if k != "anchors"} for e in edges]
-    return {"nodes": nodes, "edges": legacy, "semanticEdges": edges}
+    return {"nodes": nodes, "edges": edges, "semanticEdges": edges}
 
 
 def build_topology(repo: Path, repo_name: str, revision: str, open_notes: list[dict] | None = None) -> dict:

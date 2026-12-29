@@ -294,6 +294,31 @@ def pull_request_revisions(path, base_ref: str, head_ref: str) -> tuple[str, str
     return ancestor.stdout.decode("ascii").strip(), head, base_tip
 
 
+_HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def added_lines(diff):
+    """Yield head-side additions from a unified diff, excluding headers and context."""
+    old_left = new_left = head = 0
+    for line in diff.split("\n"):
+        if header := _HUNK.match(line):
+            old_left = int(header[1] or 1)
+            head = int(header[2])
+            new_left = int(header[3] or 1)
+        elif line.startswith("+") and new_left:
+            # Within a hunk, even "+++" can be a source line.
+            if head > 0:
+                yield head
+            head += 1
+            new_left -= 1
+        elif line.startswith("-") and old_left:
+            old_left -= 1
+        elif line.startswith(" ") and old_left and new_left:
+            head += 1
+            old_left -= 1
+            new_left -= 1
+
+
 def pull_request_files(path, base_sha: str, head_sha: str) -> list[dict]:
     diff_args = ("--no-color", *_DIFF_FLAGS, "--ignore-submodules=none",
                  "--submodule=short", "--find-renames", "-l0")
@@ -328,13 +353,13 @@ def pull_request_files(path, base_sha: str, head_sha: str) -> list[dict]:
             "additions": int(additions) if additions.isdigit() else 0,
             "deletions": int(deletions) if deletions.isdigit() else 0,
             "diff": patch[:MAX_PR_DIFF_CHARS],
+            "diffTruncated": len(patch) > MAX_PR_DIFF_CHARS,
+            "changedHeadLines": sorted(set(added_lines(patch))),
         }
         if old_path is not None:
             file["oldPath"] = old_path
         if additions == "-" and deletions == "-":
             file["binary"] = True
-        if len(patch) > MAX_PR_DIFF_CHARS:
-            file["diffTruncated"] = True
         files.append(file)
     return files
 

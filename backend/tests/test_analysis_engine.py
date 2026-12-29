@@ -156,6 +156,17 @@ def test_large_files_and_limit_skip_only_affected_paths(tmp_path, monkeypatch):
     assert result["status"] == "partial"
 
 
+def test_unresolved_calls_keep_deleted_locations_and_prefer_shared_head_locations(tmp_path):
+    source = "def run():\n    external()\n"
+    result = compare(tmp_path, {"old.py": source, "shared.py": source},
+                     {"old.py": None, "new.py": source}, committed=True)
+    diag = result["diagnostics"]
+    assert diag["unresolvedCallCount"] == 3
+    assert {(c["path"], c["line"], c["revision"]) for c in diag["unresolvedCalls"]} == {
+        ("old.py", 2, "base"), ("new.py", 2, "head"), ("shared.py", 2, "head"),
+    }
+
+
 def test_diagnostics_and_existing_tests_survive_llm(tmp_path):
     before = {"lib.py": "def run(): return 1\n", "bad.py": "def broken(:\n", "old.py": "if\n",
               "test_lib.py": "def test_run(): run()\ndef test_old(): pass\n"}
@@ -168,7 +179,8 @@ def test_diagnostics_and_existing_tests_survive_llm(tmp_path):
     diag = result["diagnostics"]
     assert diag["parseErrorFiles"] == 3 and diag["parseErrorFilePaths"] == ["bad.py", "new.py", "old.py"]
     assert diag["unresolvedCallCount"] == 55 and len(diag["unresolvedCalls"]) == 50
-    assert diag["unresolvedCalls"][0] == {"caller": "run", "target": "external", "path": "lib.py", "line": 2}
+    assert diag["unresolvedCalls"][0] == {"caller": "run", "target": "external", "path": "lib.py",
+                                          "line": 2, "revision": "head"}
     assert diag["skippedFiles"] == [] and not diag["truncated"] and diag["truncationReason"] == ""
     assert result["status"] == "partial" and result["llmStatus"] == "generated"
     assert result["plainSummary"]["testSuggestions"] == ["新建议"]

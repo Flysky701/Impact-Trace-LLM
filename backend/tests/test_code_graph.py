@@ -114,9 +114,12 @@ def test_gradle_patches_and_oversized_kotlin_files(tmp_path):
         assert code_graph.BUILD_FILES <= raw["sources"][side].keys()
         assert [s["path"] for s in snap["skippedFiles"]] == ["Large.kt"]
         assert snap["parseErrorFilePaths"] == ["Broken.kt"]
-        assert {"caller": "work", "target": "unknown", "path": "A.kt", "line": 1} in snap["unresolvedCalls"]
+        assert {"caller": "work", "target": "unknown", "path": "A.kt", "line": 1,
+                "revision": "base" if side == "before" else "head"} in snap["unresolvedCalls"]
     report = repo_analyzer.analyze_change(tmp_path, "Kotlin", "HEAD", "WORKTREE")
     assert report["status"] == "partial"
     assert report["diagnostics"]["skippedFiles"] == raw["before"]["skippedFiles"]
+    assert [call["revision"] for call in report["diagnostics"]["unresolvedCalls"]
+            if call["target"] == "unknown"] == ["head"]
     assert {c["path"] for c in report["fileChanges"]} == code_graph.BUILD_FILES
     assert all("-// old" in c["diff"] and "+// new" in c["diff"] for c in report["fileChanges"])

@@ -321,17 +321,18 @@ def read_sources(repo, entries, paths, limit):
     return sources, skipped
 
 
-def record_diagnostics(snapshot_data):
+def record_diagnostics(snapshot_data, side):
     files = snapshot_data["files"]
     snapshot_data["parseErrorFilePaths"] = sorted({f["path"] for f in files if f["errors"]})
     snapshot_data["unresolvedCalls"] = [
-        {"caller": s["qualified"], "target": c["expression"], "path": f["path"], "line": c["line"]}
+        {"caller": s["qualified"], "target": c["expression"], "path": f["path"], "line": c["line"],
+         "revision": side}
         for f in files for s in f["symbols"] for c in s["calls"] if c.get("resolution") == "unresolved"
     ]
     snapshot_data["unresolvedCallCount"] = len(snapshot_data["unresolvedCalls"])
 
 
-def snapshot(repo, revision, profile):
+def snapshot(repo, revision, profile, *, side="head"):
     working = revision == "WORKTREE"
     sha = git.resolve_revision(repo, "HEAD" if working else revision)
     entries = None if working else tree_entries(repo, sha)
@@ -372,6 +373,7 @@ def snapshot(repo, revision, profile):
             "excluded": excluded, "derivedSources": sorted(set(derivations)), "_sources": sources,
             "skippedFiles": skipped}
     connect(data)
+    record_diagnostics(data, side)
     return data
 
 
@@ -419,12 +421,11 @@ def connect(snapshot_data):
                 call["targets"] = [choices[0]["id"]]
             call["resolution"] = "candidate" if call["targets"] else "unresolved"
     snapshot_data["importEdges"] = import_edges
-    record_diagnostics(snapshot_data)
 
 
 def analyze(repo, profile, base="HEAD", head="WORKTREE", *, base_profile=None):
     repo = Path(repo).resolve()
-    before = snapshot(repo, base, base_profile or profile)
+    before = snapshot(repo, base, base_profile or profile, side="base")
     after = snapshot(repo, head, profile)
     old_sources, new_sources = before.pop("_sources"), after.pop("_sources")
     changes = []

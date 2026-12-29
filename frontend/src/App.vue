@@ -92,13 +92,13 @@ let analysesRequest = 0
 const isAdmin = computed(() => user.value?.role === 'admin')
 const isReviewer = computed(() => user.value?.role === 'reviewer')
 const isMaintainer = computed(() => isAdmin.value || !isReviewer.value && selected.value?.my_access === 'maintainer')
-const canContribute = computed(() => {
+const canManageNotes = computed(() => {
   if (!user.value || !selected.value) return false
   const access = selected.value.my_access
   return isAdmin.value || access === 'maintainer' || access === 'collaborator'
 })
-const canWrite = computed(() => canContribute.value && !isReviewer.value)
-const canReview = computed(() => canContribute.value && user.value?.role !== 'developer')
+const canAnalyze = computed(() => canManageNotes.value && !isReviewer.value)
+const canReview = computed(() => canManageNotes.value && user.value?.role !== 'developer')
 const canCreate = computed(() => !isReviewer.value && (config.value?.can_create_projects || isAdmin.value))
 const canEdit = computed(() => isAdmin.value || !isReviewer.value && (isMaintainer.value || selected.value?.owner_id === user.value?.id))
 const canConfigureAi = computed(() => !isReviewer.value && (isAdmin.value || aiStatus.value?.can_configure))
@@ -614,17 +614,17 @@ onMounted(async () => {
           <CodeExplorerView v-else-if="activeTab === 'code'" :project-id="selected.id" :repo-name="selected.name" :refs="refs"
             :latest-commit="history?.commits[0] || null" :total-commits="history?.total || 0"
             :initial-ref="codeTarget?.revision" :target-file="codeTarget?.path" :highlight-range="codeTarget?.range"
-            :notes="notes" :can-write="canWrite" @revision-changed="onCodeRevision" @inspect="drawerFocus = $event" @open-commits="openGit('commits')" @error="failure" />
-          <GitWorkspaceView v-else-if="activeTab === 'git'" :key="gitPane" :project-id="selected.id" :can-write="canWrite" :can-preview="canWrite"
+            :notes="notes" :can-manage-notes="canManageNotes" @revision-changed="onCodeRevision" @inspect="drawerFocus = $event" @open-commits="openGit('commits')" @error="failure" />
+          <GitWorkspaceView v-else-if="activeTab === 'git'" :key="gitPane" :project-id="selected.id" :can-write="canAnalyze" :can-preview="canAnalyze"
             :git-status="gitStatus" :commits="history?.commits || []" :total-commits="history?.total || 0" :offset="offset" :initial-pane="gitPane"
             @status-changed="gitStatus = $event" @committed="onCommitted" @branch-changed="onCommitted" @paginate="paginate"
             @open-source="openSource" @review-refs="openDraft" @preview-worktree="openDraft('HEAD', 'WORKTREE', '工作区变动预审', 'commit_compare')" @error="failure" />
-          <ReviewView v-else :project-id="selected.id" :can-write="canWrite" :can-fetch="isServer && canWrite"
+          <ReviewView v-else :project-id="selected.id" :can-write="canAnalyze" :can-manage-notes="canManageNotes" :can-fetch="isServer && canAnalyze"
             :current-user="user" :can-review="canReview" :member-count="contributorCount" :llm-configured="Boolean(aiStatus?.configured)"
             :analyses="analyses" :commits="history?.commits || []" :refs-data="refs" :initial-task-id="taskId" :preset-compare="presetCompare" :notes="notes"
             @select-task="selectTask" @revision-changed="reviewRevision = $event" @analyses-changed="refreshAnalyses" @notes-changed="refreshNotes" @refs-updated="refs = $event"
             @preset-consumed="presetCompare = null" @inspect="drawerFocus = $event" @open-anchor="jumpToAnchor" @open-architecture="openArchitecture" />
-          <ContextDrawer v-if="drawerFocus" :project-id="selected.id" :user-id="user.id" :focus="drawerFocus" :notes="notes" :can-write="canWrite"
+          <ContextDrawer v-if="drawerFocus" :project-id="selected.id" :user-id="user.id" :focus="drawerFocus" :notes="notes" :can-manage-notes="canManageNotes"
             @close="drawerFocus = null" @clear-focus="focusRepository" @notes-changed="refreshNotes" @open-anchor="jumpToAnchor" />
         </main>
       </template>

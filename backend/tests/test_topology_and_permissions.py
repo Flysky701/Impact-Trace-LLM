@@ -139,6 +139,9 @@ def test_admin_users_and_dynamic_project_access(client, app, repository, admin):
     assert client.get("/api/users/assignable").status_code == 200
     assert client.get(f"/api/users/assignable?project_id={project['id']}").status_code == 200
     assert client.post(f"{route}/git/branches", json={"name": "reviewer-maintainer"}).status_code == 403
+    saved = client.post(f"{route}/notes", json=note).json()
+    assert client.patch(f"{route}/notes/{saved['id']}", json={"resolved": True}).json()["resolved"]
+    assert client.delete(f"{route}/notes/{saved['id']}").status_code == 204
     login(client, "new-member")
     assert client.delete(f"{route}/members/2").status_code == 204
     with app.state.sessions() as db:
@@ -248,8 +251,10 @@ def test_python_topology_cache_and_live_anchored_notes(client, app, repository, 
     tables = {node["subtitle"]: node for node in graph["dataGraph"]["nodes"]}
     assert graph["dataGraph"]["edges"] == [
         {"from": tables["sessions"]["id"], "to": tables["accounts"]["id"], "kind": "foreignKey",
-         "parentColumns": ["id"], "childColumns": ["account_id"]},
+         "parentColumns": ["id"], "childColumns": ["account_id"],
+         "anchors": [{"path": "storage/models.py", "line": 6, "label": "sessions.account_id → accounts"}]},
     ]
+    assert graph["dataGraph"]["edges"] == graph["dataGraph"]["semanticEdges"]
 
     anc = client.post(f"{route}/analyses", json={"title": "New engine", "base_ref": repository[2]}).json()["id"]
     note = {"target_type": "line", "target_key": control, "target_label": "调度判断", "kind": "issue",

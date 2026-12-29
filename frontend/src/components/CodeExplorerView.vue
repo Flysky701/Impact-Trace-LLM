@@ -16,7 +16,7 @@ const props = defineProps<{
   targetFile?: string
   targetLine?: number | null
   notes?: MaintenanceNote[]
-  canWrite?: boolean
+  canManageNotes?: boolean
   highlightRange?: [number, number] | null
 }>()
 
@@ -371,8 +371,8 @@ async function copyCode() {
           :key="idx"
           class="code-line-row"
           :class="{ highlighted: activeHighlight && idx + 1 >= activeHighlight[0] && idx + 1 <= activeHighlight[1] }"
-        ><span v-if="canWrite || lineNotes.size" class="line-actions">
-            <button v-if="canWrite" type="button" class="line-add" :aria-label="`标注第 ${idx + 1} 行`" @click="inspectLine(idx + 1)">+</button>
+        ><span v-if="canManageNotes || lineNotes.size" class="line-actions">
+            <button v-if="canManageNotes" type="button" class="line-add" :aria-label="`标注第 ${idx + 1} 行`" @click="inspectLine(idx + 1)">+</button>
             <button v-if="lineNotes.has(idx + 1)" type="button" class="badge badge-red line-note" :aria-label="`查看第 ${idx + 1} 行的 ${lineNotes.get(idx + 1)} 处批注`" @click="inspectLine(idx + 1)">{{ lineNotes.get(idx + 1) }}</button>
           </span><span class="gutter-ln">{{ idx + 1 }}</span><span class="code-cell">{{ ln }}</span></div></code></pre>
       </div>

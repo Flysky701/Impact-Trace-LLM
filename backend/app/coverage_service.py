@@ -7,6 +7,8 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import dataclass, field
 
+from .git_service import added_lines
+
 
 def _path(value: str) -> str:
     if not isinstance(value, str) or not value.strip():
@@ -290,40 +292,30 @@ def parse_coverage_payload(content: str, fmt: str = "auto") -> dict:
     return result
 
 
-_HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _BINARY = re.compile(r"^(?:Binary files .* differ|GIT binary patch)\r?$", re.M)
-
-
-def _added_lines(diff):
-    old_left = new_left = head = 0
-    for line in diff.split("\n"):
-        if header := _HUNK.match(line):
-            old_left = int(header[1] or 1)
-            head = int(header[2])
-            new_left = int(header[3] or 1)
-        elif line.startswith("+") and new_left:
-            # Within a hunk, even "+++" can be a source line.
-            if head > 0:
-                yield head
-            head += 1
-            new_left -= 1
-        elif line.startswith("-") and old_left:
-            old_left -= 1
-        elif line.startswith(" ") and old_left and new_left:
-            head += 1
-            old_left -= 1
-            new_left -= 1
 
 
 def extract_changed_head_lines(file_changes: list[dict]) -> dict[str, list[int]]:
     changed = defaultdict(set)
     for change in file_changes:
-        diff = change.get("diff") or ""
-        if change.get("status") == "deleted" or change.get("binary") or _BINARY.search(diff):
+        if change.get("status") == "deleted" or change.get("binary"):
             continue
         path = _path(change["path"])
-        if diff.strip():
-            changed[path].update(_added_lines(diff))
+        lines = change.get("changedHeadLines")
+        if isinstance(lines, list):
+            changed[path].update(line for line in lines if type(line) is int and line > 0)
+            continue
+
+        diff = change.get("diff") or ""
+        if _BINARY.search(diff):
+            continue
+        # Older comparisons folded the preview without a diffTruncated flag.
+        truncated = change.get("diffTruncated") or "\n... 其余 " in diff
+        additions = change.get("additions")
+        if truncated and change.get("status") == "added" and type(additions) is int and additions > 0:
+            changed[path].update(range(1, additions + 1))
+        elif diff.strip() and not (truncated and change.get("after")):
+            changed[path].update(added_lines(diff))
         else:
             for interval in change.get("after") or []:
                 if isinstance(interval, (list, tuple)) and len(interval) == 2:
@@ -386,6 +378,10 @@ def evaluate_task_coverage(task_head_sha: str, file_changes: list[dict], reports
         "changedExecutableCount": 0, "changedCoveredCount": 0,
         "uncoveredFiles": [], "missingFiles": [],
     }
+    if (task_head_sha or "").strip().upper() == "WORKTREE":
+        result.update(status="not_applicable", statusLabel="不适用",
+                      reason="工作区预审无固定提交 SHA，不绑定覆盖率报告。")
+        return result
     if not reports:
         return result
     ordered = sorted(reports, key=lambda r: (r.get("created_at", 0), r["id"]), reverse=True)

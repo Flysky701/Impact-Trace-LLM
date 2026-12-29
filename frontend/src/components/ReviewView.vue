@@ -12,6 +12,7 @@ import ChecksView from './ChecksView.vue'
 const props = withDefaults(defineProps<{
   projectId: number
   canWrite: boolean
+  canManageNotes?: boolean
   canReview?: boolean
   currentUser?: User
   currentUserId?: number
@@ -24,7 +25,7 @@ const props = withDefaults(defineProps<{
   analyses: AnalysisSummary[]
   presetCompare?: { base: string; head: string; title: string; taskType?: 'commit_compare' | 'pull_request' } | null
   initialTaskId?: number | null
-}>(), { canReview: undefined })
+}>(), { canReview: undefined, canManageNotes: undefined })
 
 const emit = defineEmits<{
   inspect: [focus: DrawerFocus]
@@ -93,6 +94,9 @@ const reviewForm = reactive({
 })
 
 const mayAnalyze = computed(() => props.canWrite && props.currentUser?.role !== 'reviewer')
+const mayManageNotes = computed(() => props.canManageNotes ?? props.canWrite)
+const coverageRevision = computed(() => current.value?.head_sha.trim().toUpperCase() === 'WORKTREE' ? '' : current.value?.head_sha)
+const mayImportCoverage = computed(() => mayAnalyze.value && Boolean(coverageRevision.value))
 const isPr = computed(() => current.value?.task_type === 'pull_request')
 const requiresPeer = computed(() => isPr.value && current.value?.created_by === (props.currentUser?.id ?? props.currentUserId) && (props.memberCount ?? 0) >= 2)
 const mayReview = computed(() => (props.canReview ?? props.canWrite) && props.currentUser?.role !== 'developer'
@@ -100,6 +104,10 @@ const mayReview = computed(() => (props.canReview ?? props.canWrite) && props.cu
 const frozen = computed(() => Boolean(current.value?.reviews?.length || current.value?.review_count))
 const summary = computed(() => current.value?.result?.plainSummary)
 const llmError = computed(() => current.value?.llm_meta?.llmError || summary.value?.llmError)
+const staticGaps = computed(() => {
+  const diagnostics = current.value?.result?.diagnostics ?? current.value?.diagnostics
+  return Boolean(diagnostics?.parseErrorFiles || diagnostics?.skippedFiles?.length || diagnostics?.truncated)
+})
 const missingStages = computed(() => {
   const stages = current.value?.missing_stages || current.value?.result?.rawLogMeta?.missingStages
   return Array.isArray(stages) ? stages.join('、') : stages
@@ -436,7 +444,7 @@ watch([tab, () => current.value?.id], ([next, id]) => {
 
 type CoverageImport = Parameters<NonNullable<InstanceType<typeof ChecksView>['$props']['onImportCoverage']>>[0]
 async function importCoverage(payload: CoverageImport) {
-  if (!mayAnalyze.value || importing.value || !current.value) return
+  if (!mayImportCoverage.value || importing.value || !current.value) return
   const request = requestVersion
   importing.value = true
   importError.value = ''
@@ -458,7 +466,11 @@ async function explainWithAi() {
   error.value = ''
   try {
     const updated = await api<AnalysisDetail>(`/projects/${props.projectId}/analyses/${current.value.id}/explain`, 'POST')
-    if (request === requestVersion) { current.value = updated; converted.value = []; emit('analysesChanged', updated) }
+    if (request !== requestVersion) return
+    current.value = updated
+    converted.value = []
+    emit('analysesChanged', updated)
+    if (checks.value || tab.value === 'checks') await loadChecks()
   } catch (err) {
     if (request === requestVersion) error.value = err instanceof Error ? err.message : 'AI 解读失败'
   } finally {
@@ -574,7 +586,7 @@ function riskAlreadyNoted(point: Risk, index: number) {
 }
 
 async function noteRisk(point: Risk, index: number) {
-  if (!mayAnalyze.value || !current.value || saving.value || riskAlreadyNoted(point, index)) return
+  if (!mayManageNotes.value || !current.value || saving.value || riskAlreadyNoted(point, index)) return
   const request = requestVersion
   const anchor = point.anchors[0]
   saving.value = true; error.value = ''
@@ -763,7 +775,10 @@ async function noteRisk(point: Risk, index: number) {
           <strong>分析失败</strong><span>{{ current.error_message || '未返回失败原因，请核对版本及仓库状态。' }}</span>
         </section>
         <section v-if="current.llm_status === 'failed' || llmError" role="alert" class="alert-bar pr-failure">
-          <strong>模型解读失败</strong><span>{{ llmError || '模型未返回有效结果' }}</span><span>基础静态结果已完整保留</span>
+          <strong v-if="current.status === 'partial' && current.llm_status === 'failed' && !staticGaps">AI 解读失败，已完整保留静态分析结果</strong>
+          <strong v-else>模型解读失败</strong>
+          <span>{{ llmError || '模型未返回有效结果' }}</span>
+          <span v-if="current.status === 'completed' && !staticGaps">基础静态结果已完整保留</span>
         </section>
         <div v-if="current.llm_meta" class="pr-meta">
           <span v-if="current.llm_meta.model">模型 {{ current.llm_meta.model }}</span>
@@ -786,7 +801,7 @@ async function noteRisk(point: Risk, index: number) {
           </div>
           <p v-if="summary" class="muted">{{ summary.mode === 'llm' ? 'AI 解读' : '启发式摘要' }}</p>
           <p class="pr-description">{{ summary?.beforeVsAfter }}</p>
-          <p v-if="current.status === 'partial' || current.result?.diagnostics?.parseErrorFiles" class="muted">
+          <p v-if="staticGaps" class="muted">
             部分文件无法纳入静态分析，请结合文件差异核对影响。
           </p>
           <section v-if="hasImpact" class="stack-sm" aria-label="变更影响拓扑">
@@ -840,7 +855,7 @@ async function noteRisk(point: Risk, index: number) {
                     v-for="anchor in point.anchors" :key="anchor.path + ':' + anchor.line" type="button" class="code-chip"
                     @click="openSource(anchor, anchor.revision ?? (filesByPath.get(anchor.path)?.status === 'deleted' ? 'base' : 'head'))"
                   >{{ anchor.path }}:{{ anchor.line }}</button>
-                  <button v-if="mayAnalyze" type="button" class="btn btn-sm" :disabled="saving || riskAlreadyNoted(point, index)"
+                  <button v-if="mayManageNotes" type="button" class="btn btn-sm" :disabled="saving || riskAlreadyNoted(point, index)"
                     @click="noteRisk(point, index)">{{ riskAlreadyNoted(point, index) ? '已转为问题批注' : '转为问题批注' }}</button>
                 </div>
               </li>
@@ -882,8 +897,8 @@ async function noteRisk(point: Risk, index: number) {
             <button class="btn btn-sm" type="button" :disabled="checksLoading || importing" @click="loadChecks">{{ checksLoading ? '刷新中…' : '刷新检查' }}</button>
           </div>
           <p v-if="checksError" role="alert" class="alert-bar err">{{ checksError }}</p>
-          <ChecksView v-if="checks || !checksError" :key="current.id" :checks="checks" :loading="checksLoading" :default-revision="current.head_sha"
-            :can-import-coverage="mayAnalyze" :importing="importing" :import-error="importError"
+          <ChecksView v-if="checks || !checksError" :key="current.id" :checks="checks" :loading="checksLoading" :task-status="current.status"
+            :default-revision="coverageRevision" :can-import-coverage="mayImportCoverage" :importing="importing" :import-error="importError"
             @import-coverage="importCoverage" @open-source="openSource" />
         </section>
 
@@ -904,14 +919,14 @@ async function noteRisk(point: Risk, index: number) {
             <div class="pr-diff-tools">
               <button v-if="!file.binary && file.status !== 'added' && file.status !== 'untracked'" type="button" class="btn btn-sm" @click="openFile(file, 'base')">查看旧版源码</button>
               <button v-if="!file.binary && file.status !== 'deleted'" type="button" class="btn btn-sm" @click="openFile(file, 'head')">查看新版源码</button>
-              <button type="button" class="btn btn-sm" @click="inspectDiff(file)">{{ mayAnalyze ? '批注此文件' : '查看文件批注' }}</button>
+              <button type="button" class="btn btn-sm" @click="inspectDiff(file)">{{ mayManageNotes ? '批注此文件' : '查看文件批注' }}</button>
               <span v-if="file.binary" class="muted">二进制文件</span>
               <span v-else-if="file.diffTruncated" class="muted">差异过长，仅显示部分内容。</span>
               <span v-else-if="!file.diff" class="muted">没有可显示的文本差异。</span>
             </div>
             <div v-if="file.diff" class="pr-diff-scroll">
               <div v-for="(row, index) in diffRows(file.diff)" :key="index" class="diff-line" :class="row.kind">
-                <button v-if="mayAnalyze && row.line" type="button" class="line-add" :aria-label="`标注${row.side === 'base' ? '旧版' : '新版'}第 ${row.line} 行`"
+                <button v-if="mayManageNotes && row.line" type="button" class="line-add" :aria-label="`标注${row.side === 'base' ? '旧版' : '新版'}第 ${row.line} 行`"
                   @click="inspectDiff(file, row.side, row.line)">+</button>{{ row.text }}
               </div>
             </div>
