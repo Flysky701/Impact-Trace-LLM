@@ -1,10 +1,11 @@
 <script setup lang="ts">
+import MarkdownIt from 'markdown-it'
 import { computed, inject, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
   api, type AnalysisDetail, type Anchor, type ChatThreadDetail, type DrawerFocus, type MaintenanceNote,
   type SendChatMessagePayload, type SendChatMessageResponse,
 } from '../api'
-import { createProjectChatCache, loadProjectChats, projectChatCacheKey, refreshProjectChats, runChatAction } from '../projectChats'
+import { createProjectChatCache, loadProjectChats, projectChatCacheKey, refreshProjectChats, runChatAction, type ProjectChatState } from '../projectChats'
 
 const props = withDefaults(defineProps<{
   projectId: number; userId?: number; focus: DrawerFocus; notes: MaintenanceNote[]; canManageNotes?: boolean
@@ -40,15 +41,48 @@ const shownNotes = computed(() => props.notes.filter(note => {
   return Boolean(path && (path === primaryPath.value || focus.anchors.some(anchor => anchor.path === path)))
 }))
 
+const markdown = new MarkdownIt({ html: false, breaks: true, linkify: false })
+markdown.validateLink = url => /^(?:https?:|mailto:)/i.test(url)
+markdown.renderer.rules.link_open = (tokens, index, options, _env, renderer) => {
+  tokens[index].attrSet('target', '_blank')
+  tokens[index].attrSet('rel', 'noopener noreferrer')
+  return renderer.renderToken(tokens, index, options)
+}
+// Keep image descriptions without loading resources supplied by an answer.
+markdown.renderer.rules.image = (tokens, index, options, env, renderer) =>
+  markdown.utils.escapeHtml(renderer.renderInlineAsText(tokens[index].children ?? [], options, env))
+
+type DrawerChat = ProjectChatState & { pendingQuestion?: SendChatMessagePayload }
 const getChat = inject(projectChatCacheKey, createProjectChatCache, true)
-const chat = computed(() => getChat(props.userId, props.projectId))
+const chat = computed<DrawerChat>(() => getChat(props.userId, props.projectId))
 const chatDisabled = computed(() => !chat.value.loaded || !!chat.value.pending || !chat.value.canRequest())
 const shownTab = computed(() => globalFocus.value && chat.value.tab === 'details' ? 'chat' : chat.value.tab)
+const messages = computed(() => chat.value.activeThread?.messages.map(message => ({
+  ...message, html: message.role === 'assistant' ? markdown.render(message.content) : '',
+})) ?? [])
 const messageLog = ref<HTMLElement | null>(null)
 watch(chat, loadProjectChats, { immediate: true })
-watch([messageLog, () => chat.value.activeThread?.id, () => chat.value.activeThread?.messages.length], () => {
-  if (messageLog.value) messageLog.value.scrollTop = messageLog.value.scrollHeight
+watch([messageLog, messages, () => chat.value.pendingQuestion], () => {
+  const log = messageLog.value
+  if (!log || (!messages.value.length && !chat.value.pendingQuestion)) return
+  if (log.scrollTo) log.scrollTo({ top: log.scrollHeight, behavior: 'smooth' })
+  else log.scrollTop = log.scrollHeight
 }, { flush: 'post' })
+
+const questionInput = ref<HTMLTextAreaElement | null>(null)
+const composing = ref(false)
+watch([questionInput, () => chat.value.draftQuestion], () => {
+  const input = questionInput.value
+  if (!input) return
+  input.style.height = 'auto'
+  input.style.height = Math.min(120, Math.max(36, input.scrollHeight)) + 'px'
+}, { flush: 'post' })
+
+function onEnter(event: KeyboardEvent) {
+  if (event.shiftKey || composing.value || event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  ask()
+}
 
 let noteLink = 0
 
@@ -71,7 +105,9 @@ watch(() => props.focus, () => {
   scope.value = globalFocus.value ? 'all' : 'related'
 }, { immediate: true })
 
-const quickPrompts = ['这里负责什么工作？', '哪些上游环节依赖这里？', '改动这里最需注意什么？']
+const quickPrompts = computed(() => globalFocus.value
+  ? ['这个项目的整体架构是如何分层的？', '核心数据流是从哪里进出的？', '新人上手建议优先阅读哪些文件？']
+  : ['这里的核心职责和实现逻辑是什么？', '哪些上游模块或调用方依赖这里？', '如果改动这里，最需要注意哪些风险？'])
 
 function selectThread(event: Event) {
   const picker = event.target as HTMLSelectElement
@@ -120,14 +156,19 @@ function ask(preset?: string) {
       target_path: primaryPath.value, target_line: primaryLine.value, target_label: props.focus.title.slice(0, 200),
     }),
   }
-  const clearSentDraft = !preset || !draft
-  if (preset && clearSentDraft) state.draftQuestion = question
-  const submittedDraft = state.draftQuestion
   void runChatAction(state, 'send', async () => {
-    const { thread, user_message, assistant_message } = await api<SendChatMessageResponse>(`${state.path}/messages`, 'POST', payload)
-    state.activeThread = { ...thread, messages: [...(previous?.messages ?? []), user_message, assistant_message] }
-    state.threads = [thread, ...state.threads.filter(item => item.id !== thread.id)]
-    if (clearSentDraft && state.draftQuestion === submittedDraft) state.draftQuestion = ''
+    state.pendingQuestion = payload
+    if (!preset) state.draftQuestion = ''
+    try {
+      const { thread, user_message, assistant_message } = await api<SendChatMessageResponse>(`${state.path}/messages`, 'POST', payload)
+      state.activeThread = { ...thread, messages: [...(previous?.messages ?? []), user_message, assistant_message] }
+      state.threads = [thread, ...state.threads.filter(item => item.id !== thread.id)]
+    } catch (cause) {
+      if (!state.draftQuestion) state.draftQuestion = draft || question
+      throw cause
+    } finally {
+      state.pendingQuestion = undefined
+    }
     if (state.canRequest()) {
       try { await refreshProjectChats(state, true) }
       catch { state.error = '消息已保存，暂时无法更新对话列表。' }
@@ -228,50 +269,69 @@ async function openNote(note: MaintenanceNote) {
       </section>
 
       <section v-else-if="shownTab === 'chat'" class="drawer-chat" aria-label="对话问答">
-        <div class="row-gap" aria-live="polite">
-          <span class="badge badge-blue" :title="revision">当前问答版本 · {{ shortRevision(revision) }}</span>
-          <span v-if="previousRevision" class="muted">已从 {{ shortRevision(previousRevision) }} 切换版本，历史消息保留原版本。</span>
-        </div>
-        <div class="chat-toolbar">
+        <div class="chat-session-bar chat-toolbar">
           <select aria-label="选择对话" :value="chat.activeThread?.id ?? ''" :disabled="chatDisabled || !chat.threads.length" @change="selectThread">
             <option v-if="!chat.activeThread" value="" disabled>{{ chat.threads.length ? '选择对话' : '暂无对话' }}</option>
             <option v-for="thread in chat.threads" :key="thread.id" :value="thread.id">{{ thread.title }}</option>
           </select>
-          <button type="button" class="btn btn-sm" :disabled="chatDisabled" @click="createThread">+ 新建对话</button>
-          <button type="button" class="btn btn-sm" :disabled="chatDisabled || !chat.activeThread" @click="deleteThread">删除对话</button>
+          <button type="button" aria-label="新建对话" :disabled="chatDisabled" @click="createThread">+ 新建</button>
+          <button type="button" aria-label="删除对话" :disabled="chatDisabled || !chat.activeThread" @click="deleteThread">删除</button>
+          <span class="chat-version" :title="revision"><span>当前问答版本 · </span>{{ shortRevision(revision) }}</span>
         </div>
+        <p v-if="previousRevision" aria-live="polite" class="chat-version-notice">已从 {{ shortRevision(previousRevision) }} 切换版本，历史消息保留原版本。</p>
         <div v-if="chat.error" class="alert-bar err" role="alert">
           {{ chat.error }}
           <button v-if="!chat.loaded" type="button" class="btn btn-sm" @click="loadProjectChats(chat)">重试加载</button>
         </div>
         <div ref="messageLog" class="chat-messages" role="log" aria-label="对话记录">
           <p v-if="chat.pending === 'load'" class="muted" role="status">正在加载对话…</p>
-          <p v-else-if="chat.loaded && !chat.activeThread?.messages.length" class="muted">发送问题，开始对话。</p>
-          <article v-for="message in chat.activeThread?.messages ?? []" :key="message.id" class="chat-message"
+          <div v-else-if="chat.loaded && !messages.length && !chat.pendingQuestion" class="chat-welcome">
+            <h4>{{ globalFocus ? '想从哪里开始了解这个仓库？' : '想进一步了解这段代码吗？' }}</h4>
+            <p class="muted">可以从下面的问题开始，也可以直接提问。</p>
+            <div class="prompt-chips">
+              <button v-for="prompt in quickPrompts" :key="prompt" type="button" class="chip-btn" :disabled="chatDisabled" @click="ask(prompt)">{{ prompt }}</button>
+            </div>
+          </div>
+          <article v-for="message in messages" :key="message.id" class="chat-message"
             :class="message.role === 'user' ? 'chat-question' : 'qa-answer'" :aria-label="message.role === 'user' ? '你的问题' : '助手回答'">
             <span v-if="message.role === 'user' && message.meta.targetLabel" class="badge badge-blue">{{ message.meta.targetLabel }}</span>
             <small v-if="message.meta.revision && message.meta.revision !== revision" :title="message.meta.revision" class="muted">历史版本 {{ shortRevision(message.meta.revision) }}</small>
-            <p>{{ message.content }}</p>
+            <p v-if="message.role === 'user'">{{ message.content }}</p>
+            <div v-else class="chat-markdown" v-html="message.html"></div>
             <ul v-if="message.meta.keyPoints?.length"><li v-for="(point, index) in message.meta.keyPoints" :key="index">{{ point }}</li></ul>
             <div v-if="message.meta.anchors?.length" class="row-gap">
               <button v-for="(anchor, index) in message.meta.anchors" :key="index" type="button" class="code-chip"
                 @click="emit('openAnchor', anchor, message.meta.revision || 'HEAD')">{{ anchor.path }}:L{{ anchor.line }}</button>
             </div>
           </article>
+          <template v-if="chat.pendingQuestion">
+            <article class="chat-message chat-question" aria-label="你的问题">
+              <span v-if="chat.pendingQuestion.target_label" class="badge badge-blue">{{ chat.pendingQuestion.target_label }}</span>
+              <small v-if="chat.pendingQuestion.revision && chat.pendingQuestion.revision !== revision" :title="chat.pendingQuestion.revision" class="muted">历史版本 {{ shortRevision(chat.pendingQuestion.revision) }}</small>
+              <p>{{ chat.pendingQuestion.question }}</p>
+            </article>
+            <div class="chat-message qa-thinking" role="status">
+              <span aria-hidden="true"><i></i><i></i><i></i></span>正在结合源码思考…
+            </div>
+          </template>
         </div>
-        <div class="chat-compose">
+        <form class="chat-composer" @submit.prevent="ask()">
           <div v-if="!globalFocus" class="chat-context">
-            <span>当前上下文：{{ focus.title }}</span>
-            <button type="button" class="btn btn-sm" @click="emit('clearFocus')">× 切回全仓</button>
+            <span :title="focus.title">当前上下文：{{ focus.title }}</span>
+            <button type="button" @click="emit('clearFocus')">× 切回全仓</button>
           </div>
-          <div class="prompt-chips">
-            <button v-for="prompt in quickPrompts" :key="prompt" type="button" class="chip-btn" :disabled="chatDisabled" @click="ask(prompt)">{{ prompt }}</button>
+          <div class="chat-input-row">
+            <textarea ref="questionInput" v-model="chat.draftQuestion" name="drawerQuestion" aria-label="问题" maxlength="1500" rows="1"
+              :placeholder="globalFocus ? '提问整个仓库…' : '提问当前上下文…'" title="Enter 发送，Shift+Enter 换行"
+              @compositionstart="composing = true" @compositionend="composing = false" @blur="composing = false"
+              @keydown.enter="onEnter"></textarea>
+            <button type="submit" class="btn btn-primary chat-send" :disabled="chatDisabled || !chat.draftQuestion.trim()">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" />
+              </svg>发送
+            </button>
           </div>
-          <form class="ask-inline" @submit.prevent="ask()">
-            <input v-model="chat.draftQuestion" name="drawerQuestion" aria-label="问题" maxlength="1500" :placeholder="globalFocus ? '提问整个仓库…' : '提问当前上下文…'" />
-            <button type="submit" class="btn btn-primary btn-sm" :disabled="chatDisabled || !chat.draftQuestion.trim()">{{ chat.pending === 'send' ? '正在提问…' : '提问' }}</button>
-          </form>
-        </div>
+        </form>
       </section>
 
       <section v-else class="drawer-block" aria-label="问题批注">

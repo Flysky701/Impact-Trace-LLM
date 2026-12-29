@@ -125,17 +125,43 @@ test('开发者分析固定提交、导入覆盖率并交由审核者签署', as
     await button('确认接入').click()
     await expect(page.locator('.architecture-toolbar')).toContainText(repo.head.slice(0, 8))
     const crumbs = page.getByRole('navigation', { name: '拓扑层级' }).getByRole('button')
+    const level = page.locator('.topology-level')
     await expect(crumbs).toHaveText(['全仓全景'])
-    await page.locator('[data-id="pkg"] .topology-drill').click()
+    await expect(level).toHaveText('全仓模块')
+    const footer = page.locator('[data-id="pkg"] .topology-drill')
+    await expect(footer).toHaveAccessibleName(/进入内部 · \d+ 个子域/)
+    await footer.click()
     await expect(crumbs).toHaveCount(2)
-    await page.locator('.topology-drill').first().click()
+    await expect(level).toHaveText('子域结构')
+    await expect(page.locator('.topology-drill').first()).toHaveAccessibleName(/展开内部 · \d+ 个文件/)
+    await page.locator('.topology-title').first().dblclick()
     await expect(crumbs).toHaveCount(3)
+    await expect(level).toHaveText('文件明细')
+    await expect(crumbs.last()).toHaveAttribute('aria-current', 'location')
+    await expect(page.locator('.inspector-drawer')).toHaveCount(0)
     await expect(page.locator('.topology-node[data-id="pkg/table.py"]')).toBeVisible()
     await expect(page.getByRole('heading', { name: '核心组件的执行流程' })).toBeVisible()
     await button('数据模型拓扑').click()
     const document = page.locator('.topology-node[data-id="pkg/storage.py::Document"]')
     await expect(document.locator('.topology-fields')).toContainText('id · 主键')
     await expect(document.locator('.topology-fields')).toContainText('value')
+  })
+
+  await test.step('全仓问答支持多行草稿并显示本地分析回答', async () => {
+    await button(/^问答与批注/).click()
+    const composer = page.locator('textarea[name=drawerQuestion]')
+    await expect(page.locator('.chat-welcome .prompt-chips button')).toHaveCount(3)
+    await expect(button('发送')).toBeDisabled()
+    await composer.fill('Table.update')
+    await composer.press('Shift+Enter')
+    await composer.pressSequentially('doc_ids')
+    await expect(composer).toHaveValue('Table.update\ndoc_ids')
+    await button('发送').click()
+    await expect(page.locator('.chat-question p')).toHaveText('Table.update\ndoc_ids')
+    await expect(page.locator('.chat-markdown')).not.toBeEmpty()
+    await expect(composer).toHaveValue('')
+    await button('关闭详情抽屉').click()
+    await expect(page.locator('.inspector-drawer')).toHaveCount(0)
   })
 
   await test.step('切换分支并从源码行锚点打开固定版本', async () => {
@@ -164,6 +190,13 @@ test('开发者分析固定提交、导入覆盖率并交由审核者签署', as
     await expect(upsert.locator('.badge')).toHaveText('自身也有改动')
     await expect(page.locator('.pr-caller').filter({ hasText: 'Table.update → Table.update_multiple' })).toBeVisible()
     await expect(page.locator('.topology-card.changed')).toContainText('直接改动')
+    await expect.poll(() => page.locator('.topology-svg').evaluate(svg => {
+      const viewport = svg.getBoundingClientRect()
+      const nodes = [...svg.querySelectorAll('.topology-node')].map(node => node.getBoundingClientRect())
+      const x = (Math.min(...nodes.map(node => node.left)) + Math.max(...nodes.map(node => node.right))) / 2
+      const y = (Math.min(...nodes.map(node => node.top)) + Math.max(...nodes.map(node => node.bottom))) / 2
+      return Math.hypot(x - viewport.left - viewport.width / 2, y - viewport.top - viewport.height / 2)
+    })).toBeLessThan(1)
   })
 
   await test.step('对照控制流、标红与原始旧图，并从旧图跳转到基准源码', async () => {
@@ -185,7 +218,15 @@ test('开发者分析固定提交、导入覆盖率并交由审核者签署', as
     await expect(flow).toHaveAttribute('data-mode', 'base_raw')
     await expect(flow.locator('.flow-notes, .flow-status')).toHaveCount(0)
     await flow.getByRole('button', { name: '适应画布' }).click()
+    const report = page.url()
     await flow.locator('.kind-loop .flow-card').click()
+    await expect(page).toHaveURL(report.replace(/\/pulls\/\d+$/, '/code'))
+    await expect(revision).toHaveValue(repo.base)
+    await expect(highlighted.first()).toContainText('for doc_id in doc_ids:')
+    await page.goBack()
+    await expect(page).toHaveURL(report)
+    await expect(page.locator('.pr-detail-heading')).toContainText(compareTitle)
+    await page.goForward()
     await expect(revision).toHaveValue(repo.base)
     await expect(highlighted.first()).toContainText('for doc_id in doc_ids:')
     await button('← 返回合并请求').click()
@@ -238,6 +279,10 @@ test('开发者分析固定提交、导入覆盖率并交由审核者签署', as
 
   await test.step('审核者无分析和导入权限，须说明未执行原因，签署后刷新保留历史', async () => {
     await button('退出').click()
+    const configRequests: string[] = []
+    page.on('request', request => {
+      if (request.url().endsWith('/api/config')) configRequests.push(request.url())
+    })
     await login(page, 'reviewer')
     await button('合并请求').click()
     const task = page.locator('.pr-list-item').filter({ hasText: aiTitle })
@@ -266,6 +311,7 @@ test('开发者分析固定提交、导入覆盖率并交由审核者签署', as
     await button(/^审核与测试\s*1$/).click()
     await expect(review.locator('p')).toHaveText([comment, reason])
     await expect(review.getByText('未执行', { exact: true })).toBeVisible()
+    expect(configRequests).toEqual([])
   })
 
   await test.step('切回开发者验证冻结报告和移动端布局', async () => {

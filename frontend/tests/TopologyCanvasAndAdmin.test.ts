@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { api, ApiError, type AdminUserItem, type Project, type ProjectMemberItem, type User } from '../src/api'
 import AdminAccessModal from '../src/components/AdminAccessModal.vue'
 import TopologyCanvas from '../src/components/TopologyCanvas.vue'
@@ -7,6 +7,7 @@ import TopologyCanvas from '../src/components/TopologyCanvas.vue'
 vi.mock('../src/api', async importOriginal => ({ ...await importOriginal<typeof import('../src/api')>(), api: vi.fn() }))
 const mockApi = vi.mocked(api)
 beforeEach(() => { mockApi.mockReset() })
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 it('lays out the graph, drops orphan edges, merges duplicates, and supports pan, zoom, and drill-down', async () => {
   const wrapper = mount(TopologyCanvas, {
@@ -26,8 +27,8 @@ it('lays out the graph, drops orphan edges, merges duplicates, and supports pan,
   const camera = () => wrapper.get('.topology-content').attributes('transform')
   const svg = wrapper.get('svg')
   const node = wrapper.get('[data-id=a]')
-  const edge = wrapper.get('.topology-edge path')
-  const horizontal = edge.attributes('d')
+  const edgePath = () => wrapper.get('.topology-edge path').attributes('d')
+  const horizontal = edgePath()
   expect(horizontal).toContain(' C ')
   expect(wrapper.findAll('.topology-edge')).toHaveLength(1)
   expect(wrapper.get('.topology-edge text').text()).toContain('引用 ×1')
@@ -40,7 +41,10 @@ it('lays out the graph, drops orphan edges, merges duplicates, and supports pan,
   expect(wrapper.emitted('select')).toEqual([['a']])
   await wrapper.setProps({ selectedId: 'a' })
   expect(button('入口').attributes('aria-pressed')).toBe('true')
-  await button('下钻展开 ↘').trigger('click')
+  expect(node.get('.topology-badge').text()).toBe('1 个子域')
+  expect(node.get('.topology-drill span').text()).toBe('查看内部结构')
+  expect(node.get('.drill-chevron').text()).toBe('›')
+  await node.get('.topology-drill').trigger('click')
   expect(wrapper.emitted('drillDown')).toEqual([['a']])
   expect(wrapper.emitted('select')).toHaveLength(1)
   await node.get('.topology-card').trigger('dblclick')
@@ -48,9 +52,9 @@ it('lays out the graph, drops orphan edges, merges duplicates, and supports pan,
 
   await button('纵向 TB').trigger('click')
   expect(button('纵向 TB').attributes('aria-pressed')).toBe('true')
-  expect(edge.attributes('d')).not.toBe(horizontal)
+  expect(edgePath()).not.toBe(horizontal)
   await button('横向 LR').trigger('click')
-  expect(edge.attributes('d')).toBe(horizontal)
+  expect(edgePath()).toBe(horizontal)
   const fit = camera()
   await button('放大 +').trigger('click')
   expect(camera()).not.toBe(fit)
@@ -81,21 +85,82 @@ it('integrates level navigation and preserves the crumb payload', async () => {
   const crumbs = [
     { id: 'root', label: '全仓全景' },
     { id: 'module', label: '界面', moduleId: 'ui' },
-    { id: 'submodule', label: '详情', moduleId: 'ui', submoduleId: 'detail' },
+    { id: 'submodule', label: '详情', levelLabel: '文件明细', moduleId: 'ui', submoduleId: 'detail' },
   ]
-  const wrapper = mount(TopologyCanvas, { props: { nodes: [], edges: [], canGoUp: true, canGoRoot: true, breadcrumbs: crumbs } })
+  const wrapper = mount(TopologyCanvas, { props: { nodes: [], edges: [], canGoUp: true, breadcrumbs: crumbs } })
   const button = (name: string) => wrapper.findAll('button').find(item => item.text() === name)!
-  await button('← 返回上一级').trigger('click')
-  await button('⌂ 回到顶层').trigger('click')
+  expect(wrapper.get('.topology-level').text()).toBe('文件明细')
+  await button('← 返回上级').trigger('click')
   await button('界面').trigger('click')
+  await button('全仓全景').trigger('click')
   expect(wrapper.emitted('goUp')).toEqual([[]])
-  expect(wrapper.emitted('goRoot')).toEqual([[]])
-  expect(wrapper.emitted('navigateCrumb')).toEqual([[crumbs[1]]])
+  expect(wrapper.emitted('navigateCrumb')).toEqual([[crumbs[1]], [crumbs[0]]])
   expect(button('详情').attributes('aria-current')).toBe('location')
-  await wrapper.setProps({ canGoUp: false, canGoRoot: false })
-  expect(button('← 返回上一级')).toBeUndefined()
-  expect(button('⌂ 回到顶层')).toBeUndefined()
+  await wrapper.setProps({ canGoUp: false, breadcrumbs: crumbs.slice(0, 1) })
+  expect(button('← 返回上级')).toBeUndefined()
+  expect(wrapper.get('.topology-stage').classes()).toContain('stage-back')
+  expect(wrapper.get('.topology-stage .topology-content').attributes('transform')).toContain('translate(')
+  await wrapper.setProps({ breadcrumbs: [] })
+  expect(wrapper.get('.topology-stage').classes()).toContain('stage-in')
   wrapper.unmount()
+})
+
+it('可下钻卡片的单击打开详情，双击标题直接进入内部，不触发详情', async () => {
+  vi.useFakeTimers()
+  const wrapper = mount(TopologyCanvas, {
+    props: { nodes: [{ id: 'a', title: '入口', subtitle: '说明', canDrillDown: true }], edges: [] },
+  })
+  const title = wrapper.get('.topology-title')
+  const click = (element: Element, detail: number) => element.dispatchEvent(new MouseEvent('click', { bubbles: true, detail }))
+  click(title.element, 1)
+  click(title.element, 2)
+  await title.trigger('dblclick')
+  vi.advanceTimersByTime(500)
+  expect(wrapper.emitted('drillDown')).toEqual([['a']])
+  expect(wrapper.emitted('select')).toBeUndefined()
+  click(wrapper.get('.topology-subtitle').element, 1)
+  vi.advanceTimersByTime(500)
+  expect(wrapper.emitted('select')).toEqual([['a']])
+  wrapper.unmount()
+})
+
+it('挂载和下一帧按 SVG 实际大小居中单节点，容器变窄时重新缩放并居中', async () => {
+  const box = vi.spyOn(SVGSVGElement.prototype, 'getBoundingClientRect')
+    .mockReturnValueOnce(new DOMRect(50, 90, 800, 400))
+    .mockReturnValue(new DOMRect(50, 90, 720, 560))
+  let frame!: FrameRequestCallback
+  const cancel = vi.fn()
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frame = callback; return 13 })
+  vi.stubGlobal('cancelAnimationFrame', cancel)
+  let resize!: (entries: { contentRect: DOMRect }[]) => void
+  const disconnect = vi.fn()
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: typeof resize) { resize = callback }
+    observe() {}
+    disconnect = disconnect
+  })
+  const wrapper = mount(TopologyCanvas, {
+    props: { nodes: [{ id: 'a', title: '变更影响', subtitle: '说明', status: 'changed' }], edges: [] },
+  })
+  const checkCenter = async (width: number, height: number) => {
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('svg').attributes('viewBox')).toBe(`0 0 ${width} ${height}`)
+    const node = wrapper.get('.topology-node')
+    const [x, y, scale] = wrapper.get('.topology-content').attributes('transform')!.match(/-?[\d.]+/g)!.map(Number)
+    const [left, top, w, h] = ['x', 'y', 'width', 'height'].map(name => Number(node.attributes(name)))
+    expect(x + (left + w / 2) * scale).toBeCloseTo(width / 2)
+    expect(y + (top + h / 2) * scale).toBeCloseTo(height / 2)
+    expect(w * scale).toBeLessThanOrEqual(width)
+  }
+  await checkCenter(800, 400)
+  frame(0)
+  await checkCenter(720, 560)
+  expect(box).toHaveBeenCalledTimes(2)
+  resize([{ contentRect: new DOMRect(0, 0, 240, 220) }])
+  await checkCenter(240, 220)
+  wrapper.unmount()
+  expect(cancel).toHaveBeenCalledWith(13)
+  expect(disconnect).toHaveBeenCalledOnce()
 })
 
 it('keeps the strongest dense-graph links and reveals related links on hover or selection', async () => {

@@ -51,10 +51,13 @@ const currentModule = computed(() => modules.value.find(node => node.id === modu
 const currentSubmodule = computed(() => subgraph.value?.nodes.find(node => node.id === submoduleId.value))
 const breadcrumbs = computed<TopologyCrumb[]>(() => {
   if (mode.value !== 'architecture') return []
-  const crumbs: TopologyCrumb[] = [{ id: 'root', label: '全仓全景' }]
-  if (currentModule.value) crumbs.push({ id: `module:${moduleId.value}`, label: currentModule.value.title, moduleId: moduleId.value })
+  const crumbs: TopologyCrumb[] = [{ id: 'root', label: '全仓全景', levelLabel: '全仓模块' }]
+  if (currentModule.value) crumbs.push({
+    id: `module:${moduleId.value}`, label: currentModule.value.title, levelLabel: '子域结构', moduleId: moduleId.value,
+  })
   if (currentSubmodule.value) crumbs.push({
-    id: `submodule:${submoduleId.value}`, label: currentSubmodule.value.title, moduleId: moduleId.value, submoduleId: submoduleId.value,
+    id: `submodule:${submoduleId.value}`, label: currentSubmodule.value.title, levelLabel: '文件明细',
+    moduleId: moduleId.value, submoduleId: submoduleId.value,
   })
   return crumbs
 })
@@ -155,8 +158,11 @@ const nodes = computed(() => {
     const affected = subgraph.value ? props.impact?.affectedL2 : props.impact?.affectedL1
     return {
       ...node, tone: topologyTone(node.id, node.title, moduleTone.value), subtitle: node.description, canDrillDown: true,
-      badgeText: 'submoduleCount' in node ? `${node.submoduleCount} 个子域` : undefined,
-      metricsText: `${node.fileCount} 个文件 · ${node.lineCount} 行`, issueCount: issueCount(node.id, node.issueCount),
+      drillLabel: subgraph.value
+        ? node.fileCount ? `展开内部 · ${node.fileCount} 个文件` : '查看包含文件'
+        : 'submoduleCount' in node && node.submoduleCount ? `进入内部 · ${node.submoduleCount} 个子域` : '查看内部结构',
+      metricsText: subgraph.value ? `${node.lineCount} 行` : `${node.fileCount} 个文件 · ${node.lineCount} 行`,
+      issueCount: issueCount(node.id, node.issueCount),
       status: changed?.includes(node.id) ? 'changed' as const : affected?.includes(node.id) ? 'affected' as const : undefined,
     }
   })
@@ -242,9 +248,9 @@ function inspectStep(flow: MacroFlow, step: MacroFlow['steps'][number]) {
       </header>
 
       <TopologyCanvas v-if="mode !== 'flows'" :nodes="nodes" :edges="edges" :selected-id="selectedId"
-        :breadcrumbs="breadcrumbs" :can-go-up="mode === 'architecture' && Boolean(moduleId)" :can-go-root="mode === 'architecture' && Boolean(moduleId)"
+        :breadcrumbs="breadcrumbs" :can-go-up="mode === 'architecture' && Boolean(moduleId)"
         @select="inspectNode" @open-source="emit('openCode', $event, version)"
-        @drill-down="drill" @go-up="goUp" @go-root="goTo()" @navigate-crumb="navigateCrumb" />
+        @drill-down="drill" @go-up="goUp" @navigate-crumb="navigateCrumb" />
 
       <section v-if="mode === 'flows' || components && mode === 'architecture'" ref="flowSection" class="stack-sm architecture-flows">
         <div class="row-between">

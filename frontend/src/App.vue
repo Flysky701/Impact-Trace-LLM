@@ -139,11 +139,8 @@ function failure(cause: unknown) {
 }
 
 async function readConfig() {
-  try { return await api<AppConfig>('/config') }
-  catch (cause) {
-    if (user.value?.role === 'reviewer' && cause instanceof ApiError && cause.status === 403) return null
-    throw cause
-  }
+  if (user.value?.role === 'reviewer') return null
+  return api<AppConfig>('/config')
 }
 
 async function readAccounts() {
@@ -352,8 +349,9 @@ function onCommitted() {
   void Promise.all([refreshRefs(), refreshGitStatus(), loadHistory()])
 }
 
-function readRoute() {
-  return /^#\/projects\/(\d+)\/pulls(?:\/(\d+))?$/.exec(window.location.hash)
+function readRoute(): { id: number; tab: 'review' | 'code'; task: number | null } | null {
+  const match = /^#\/projects\/(\d+)\/(code|pulls(?:\/(\d+))?)$/.exec(window.location.hash)
+  return match && { id: Number(match[1]), tab: match[2] === 'code' ? 'code' : 'review', task: Number(match[3]) || null }
 }
 
 function writeRoute(hash: string, replace = false) {
@@ -379,16 +377,16 @@ function openProject(id: number, tab: Tab = 'overview', task: number | null = nu
   projectId.value = id
   activeTab.value = tab
   taskId.value = task
-  writeRoute(tab === 'review' ? pullRoute() : '', true)
+  writeRoute(tab === 'review' ? pullRoute() : tab === 'code' ? `#/projects/${id}/code` : '', true)
   if (user.value) void loadProjectChats(getProjectChat(user.value.id, id))
   void Promise.all([refreshRefs(), refreshGitStatus(), loadHistory(), refreshAnalyses(), refreshNotes(), refreshMembers()])
 }
 
 function openInitialProject() {
   const route = readRoute()
-  const requested = route && projects.value.find(project => project.id === Number(route[1]))
+  const requested = route && projects.value.some(project => project.id === route.id)
   if (route && !requested) error.value = '当前账号无法打开链接中的仓库。'
-  if (requested) openProject(requested.id, 'review', Number(route?.[2]) || null)
+  if (route && requested) openProject(route.id, route.tab, route.task)
   else if (projects.value[0]) openProject(projects.value[0].id)
   else { projectId.value = undefined; resetWorkspace(); writeRoute('', true) }
 }
@@ -404,14 +402,17 @@ function applyHistoryRoute() {
   if (!user.value) return
   const route = readRoute()
   if (!route) { navigate('overview'); return }
-  const id = Number(route[1])
+  const { id, tab, task } = route
   if (!projects.value.some(project => project.id === id)) { error.value = '当前账号无法打开链接中的仓库。'; return }
-  const task = Number(route[2]) || null
-  if (projectId.value !== id) openProject(id, 'review', task)
+  if (projectId.value !== id) openProject(id, tab, task)
   else {
-    if (taskId.value !== task) reviewRevision.value = ''
-    activeTab.value = 'review'; taskId.value = task
-    architectureTask.value = null; returningToReview.value = false; drawerFocus.value = null; presetCompare.value = null
+    if (tab === 'review') {
+      if (taskId.value !== task) reviewRevision.value = ''
+      taskId.value = task
+    }
+    activeTab.value = tab
+    returningToReview.value = tab === 'code' && !!taskId.value && !!codeTarget.value
+    architectureTask.value = null; drawerFocus.value = null; presetCompare.value = null
   }
 }
 
@@ -428,6 +429,9 @@ function openArchitecture(task: AnalysisDetail) {
 }
 
 function jumpToAnchor(anchor: Anchor, revision: string) {
+  if (activeTab.value === 'review' && taskId.value && projectId.value) {
+    writeRoute(`#/projects/${projectId.value}/code`)
+  }
   returningToReview.value ||= activeTab.value === 'review'
   drawerFocus.value = null
   codeTarget.value = { revision: revision || 'HEAD', path: anchor.path, range: [anchor.line, anchor.end || anchor.line] }
@@ -624,8 +628,10 @@ onMounted(async () => {
             :analyses="analyses" :commits="history?.commits || []" :refs-data="refs" :initial-task-id="taskId" :preset-compare="presetCompare" :notes="notes"
             @select-task="selectTask" @revision-changed="reviewRevision = $event" @analyses-changed="refreshAnalyses" @notes-changed="refreshNotes" @refs-updated="refs = $event"
             @preset-consumed="presetCompare = null" @inspect="drawerFocus = $event" @open-anchor="jumpToAnchor" @open-architecture="openArchitecture" />
-          <ContextDrawer v-if="drawerFocus" :project-id="selected.id" :user-id="user.id" :focus="drawerFocus" :notes="notes" :can-manage-notes="canManageNotes"
-            @close="drawerFocus = null" @clear-focus="focusRepository" @notes-changed="refreshNotes" @open-anchor="jumpToAnchor" />
+          <Transition name="drawer-slide">
+            <ContextDrawer v-if="drawerFocus" :project-id="selected.id" :user-id="user.id" :focus="drawerFocus" :notes="notes" :can-manage-notes="canManageNotes"
+              @close="drawerFocus = null" @clear-focus="focusRepository" @notes-changed="refreshNotes" @open-anchor="jumpToAnchor" />
+          </Transition>
         </main>
       </template>
       <AdminAccessModal v-if="showAccess && isMaintainer" :projects="projects" :project-id="projectId" :is-admin="isAdmin"

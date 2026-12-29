@@ -258,8 +258,16 @@ async function capture(browser, baseURL, root, data) {
   const project = await post(page, '/projects', { name: 'TinyDB', repository_path: tinydb, reviewer_id })
   await page.reload()
   const topology = page.locator('.architecture-view')
-  await topology.locator('.topology-node[data-id="tinydb"] .topology-drill').click()
-  await expect(topology.locator('.topology-crumbs button')).toHaveCount(2)
+  const drillTinyDB = async () => {
+    const footer = topology.locator('.topology-node[data-id="tinydb"] .topology-drill')
+    await expect(footer).toHaveAccessibleName(/进入内部 · \d+ 个子域/)
+    await footer.click()
+    await expect(topology.locator('.topology-level')).toHaveText('子域结构')
+    const crumbs = topology.getByRole('navigation', { name: '拓扑层级' }).getByRole('button')
+    await expect(crumbs).toHaveCount(2)
+    await expect(crumbs.last()).toHaveAttribute('aria-current', 'location')
+  }
+  await drillTinyDB()
   await expect(topology.locator('.topology-edge path').first()).toBeVisible()
   await button('适应画布').click()
   await shot('02-topology-overview.png')
@@ -278,6 +286,7 @@ async function capture(browser, baseURL, root, data) {
   const target = flow.locator('[data-revision="head"] .flow-card').filter({ hasText: 'updated_ids: List[int] = []' })
   await graphButton('适应画布').click()
   await target.click()
+  await expect(page).toHaveURL(`/#/projects/${project.id}/code`)
   await expect(page.getByLabel('切换分支或版本')).toHaveValue(data.head)
   const highlighted = page.locator('.code-line-row.highlighted')
   await expect(highlighted).toContainText('updated_ids: List[int] = []')
@@ -295,6 +304,7 @@ async function capture(browser, baseURL, root, data) {
   await shot('03-code-explorer.png')
 
   await button('← 返回合并请求').click()
+  await expect(page).toHaveURL(`/#/projects/${project.id}/pulls/${analysis.id}`)
   const caller = page.locator('.pr-caller').filter({ hasText: 'Table.update → Table.upsert' })
   await expect(caller.locator('.badge')).toHaveText('自身也有改动')
   await expect(page.locator('.topology-card.changed')).toContainText('1 个改动文件')
@@ -414,7 +424,7 @@ async function capture(browser, baseURL, root, data) {
 
   await page.setViewportSize({ width: 390, height: 844 })
   await button('TinyDB').click()
-  await topology.locator('[data-id="tinydb"] .topology-drill').click()
+  await drillTinyDB()
   await button('纵向 TB').click()
   await button('适应画布').click()
   await page.evaluate(() => window.scrollTo(0, 0))

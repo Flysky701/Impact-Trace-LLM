@@ -1,6 +1,6 @@
 <script lang="ts">
 export type TopologyTone = 'ui' | 'core' | 'data' | 'io' | 'vision' | 'infra'
-export interface TopologyCrumb { id: string; label: string; moduleId?: string; submoduleId?: string }
+export interface TopologyCrumb { id: string; label: string; levelLabel?: string; moduleId?: string; submoduleId?: string }
 </script>
 
 <script setup lang="ts">
@@ -23,7 +23,7 @@ function edgeLabel(edge: CanvasEdge) {
 const props = withDefaults(defineProps<{
   nodes: {
     id: string; title: string; subtitle: string; badgeText?: string; metricsText?: string;
-    issueCount?: number; canDrillDown?: boolean; status?: 'normal' | 'changed' | 'affected';
+    issueCount?: number; canDrillDown?: boolean; drillLabel?: string; status?: 'normal' | 'changed' | 'affected';
     tone?: TopologyTone;
     fields?: { name: string; type: string; primary?: boolean }[];
   }[]
@@ -32,11 +32,10 @@ const props = withDefaults(defineProps<{
   initialDirection?: 'LR' | 'TB'
   emptyText?: string
   canGoUp?: boolean
-  canGoRoot?: boolean
   breadcrumbs?: TopologyCrumb[]
 }>(), { initialDirection: 'LR', emptyText: '当前层级没有可展示的关系。' })
 const emit = defineEmits<{
-  select: [id: string]; drillDown: [id: string]; goUp: []; goRoot: []; navigateCrumb: [crumb: TopologyCrumb]
+  select: [id: string]; drillDown: [id: string]; goUp: []; navigateCrumb: [crumb: TopologyCrumb]
   openSource: [anchor: Anchor]
 }>()
 
@@ -51,6 +50,28 @@ let suppressClick = false
 const showAllEdges = ref(false)
 const hoveredId = ref('')
 const cardWidth = 284
+const levelLabel = computed(() => props.breadcrumbs?.at(-1)?.levelLabel)
+const hasDrill = computed(() => props.nodes.some(node => node.canDrillDown))
+const stageKey = computed(() => JSON.stringify([direction.value, props.breadcrumbs?.map(crumb => crumb.id)]))
+const stageTransition = ref('stage-in')
+let selectTimer: number | undefined
+
+watch([stageKey, () => props.breadcrumbs?.length ?? 0], ([, depth], [, previous]) => {
+  window.clearTimeout(selectTimer)
+  stageTransition.value = depth && depth < previous ? 'stage-back' : 'stage-in'
+})
+
+function selectNode(event: MouseEvent, node: typeof props.nodes[number]) {
+  window.clearTimeout(selectTimer)
+  // Only defer pointer clicks that could be the start of a double-click.
+  if (!node.canDrillDown || !event.detail) emit('select', node.id)
+  else if (event.detail === 1) selectTimer = window.setTimeout(() => emit('select', node.id), 240)
+}
+
+function drillDown(id: string) {
+  window.clearTimeout(selectTimer)
+  emit('drillDown', id)
+}
 
 function curve(points: Point[]) {
   const first = points[0]
@@ -120,7 +141,7 @@ const graph = computed(() => {
   })
   for (const node of props.nodes) {
     const tags = node.badgeText || node.metricsText || node.issueCount || (node.status && node.status !== 'normal')
-    const height = 76 + (tags ? 39 : 0) + Math.min(node.fields?.length ?? 0, 4) * 20 + (node.canDrillDown ? 33 : 0)
+    const height = 80 + (tags ? 39 : 0) + Math.min(node.fields?.length ?? 0, 4) * 22 + (node.canDrillDown ? 32 : 0)
     g.setNode(node.id, { width: cardWidth, height })
   }
   const prune = dense.value && !showAllEdges.value
@@ -179,20 +200,33 @@ function fit() { applyScale(fitScale.value) }
 function autoFit() {
   applyScale(props.nodes.length >= 7 && fitScale.value < 0.72 ? 0.72 : fitScale.value)
 }
-watch([graph, viewport], autoFit, { immediate: true })
+watch(graph, autoFit, { immediate: true })
 watch(() => props.initialDirection, value => { direction.value = value })
 watch(() => props.nodes, () => { hoveredId.value = '' })
 
 let resizeObserver: ResizeObserver | undefined
+let measureFrame: number | undefined
+function measureViewport({ width, height }: DOMRectReadOnly) {
+  if (width > 0 && height > 0) viewport.value = { width, height }
+  autoFit()
+}
 onMounted(() => {
-  if (!svg.value || typeof ResizeObserver === 'undefined') return
+  if (!svg.value) return
+  const canvas = svg.value
+  measureViewport(canvas.getBoundingClientRect())
+  measureFrame = requestAnimationFrame(() => measureViewport(canvas.getBoundingClientRect()))
+  if (typeof ResizeObserver === 'undefined') return
   resizeObserver = new ResizeObserver(([entry]) => {
     const { width, height } = entry.contentRect
-    if (width > 0 && height > 0) viewport.value = { width, height }
+    if (width !== viewport.value.width || height !== viewport.value.height) measureViewport(entry.contentRect)
   })
-  resizeObserver.observe(svg.value)
+  resizeObserver.observe(canvas)
 })
-onBeforeUnmount(() => resizeObserver?.disconnect())
+onBeforeUnmount(() => {
+  window.clearTimeout(selectTimer)
+  if (measureFrame !== undefined) cancelAnimationFrame(measureFrame)
+  resizeObserver?.disconnect()
+})
 
 function position(event: MouseEvent): Point {
   const box = svg.value?.getBoundingClientRect()
@@ -250,8 +284,8 @@ function preventDragClick(event: MouseEvent) {
   <section class="topology-canvas card">
     <div class="topology-controls">
       <div class="topology-navigation">
-        <button v-if="canGoRoot" class="btn btn-sm" type="button" @click="emit('goRoot')">⌂ 回到顶层</button>
-        <button v-if="canGoUp" class="btn btn-sm topology-up" type="button" @click="emit('goUp')">← 返回上一级</button>
+        <button v-if="canGoUp" class="btn btn-sm topology-up" type="button" @click="emit('goUp')">← 返回上级</button>
+        <span v-if="levelLabel" class="topology-level">{{ levelLabel }}</span>
         <nav v-if="breadcrumbs?.length" class="topology-crumbs" aria-label="拓扑层级">
           <template v-for="(crumb, index) in breadcrumbs" :key="crumb.id">
             <span v-if="index" class="crumb-sep" aria-hidden="true">/</span>
@@ -259,6 +293,7 @@ function preventDragClick(event: MouseEvent) {
               @click="emit('navigateCrumb', crumb)">{{ crumb.label }}</button>
           </template>
         </nav>
+        <span v-if="hasDrill" class="topology-hint">单击查详情 · 双击进内部</span>
       </div>
       <div class="topology-tools">
         <button v-if="dense" class="btn btn-sm" type="button" :title="showAllEdges ? '切换到精简连线' : '显示全部连线'"
@@ -287,45 +322,48 @@ function preventDragClick(event: MouseEvent) {
             <path d="M 0 0 L 10 5 L 0 10 z" :fill="active ? 'var(--edge-active)' : 'var(--edge-stroke)'" />
           </marker>
         </defs>
-        <g class="topology-content" :transform="`translate(${camera.x} ${camera.y}) scale(${camera.scale})`">
-          <g v-for="edge in visibleEdges" :key="edge.id" class="topology-edge" :class="{ 'edge-active': edge.active, 'edge-muted': edge.muted }"
-            :data-from="edge.from" :data-to="edge.to" :aria-hidden="edge.anchor ? undefined : true"
-            :role="edge.anchor ? 'button' : undefined" :tabindex="edge.anchor ? 0 : undefined"
-            :aria-label="edge.anchor && `查看${edge.label}源码 ${edge.anchor.path}:L${edge.anchor.line}`"
-            @click="edge.anchor && emit('openSource', edge.anchor)"
-            @keydown.enter.prevent="edge.anchor && emit('openSource', edge.anchor)"
-            @keydown.space.prevent="edge.anchor && emit('openSource', edge.anchor)">
-            <path :d="edge.path" :marker-end="`url(#${markerId}${edge.active ? '-active' : ''})`" />
-            <path v-if="edge.anchor" :d="edge.path" class="edge-hit" />
-            <text v-if="edge.label" :x="edge.x" :y="edge.y" dy="-.42em" text-anchor="middle">{{ edge.label }}</text>
-          </g>
-          <foreignObject v-for="node in graph.nodes" :key="node.id"
-            :x="node.x - cardWidth / 2" :y="node.y - node.height / 2" :width="cardWidth" :height="node.height"
-            class="topology-node" :data-id="node.id"
-            @pointerenter="hoveredId = drag?.moved ? '' : node.id" @pointerleave="hoveredId = ''">
-            <div xmlns="http://www.w3.org/1999/xhtml" class="topology-card"
-              :class="[node.status, node.tone ? `tone-${node.tone}` : undefined, { selected: node.id === selectedId }]"
-              @click="emit('select', node.id)" @dblclick="node.canDrillDown && emit('drillDown', node.id)">
-              <button type="button" class="topology-title" :title="node.title" :aria-pressed="node.id === selectedId"
-                @click.stop="emit('select', node.id)">{{ node.title }}</button>
-              <p class="topology-subtitle" :title="node.subtitle">{{ node.subtitle }}</p>
-              <div v-if="node.badgeText || node.metricsText || node.issueCount || (node.status && node.status !== 'normal')" class="topology-badges">
-                <span v-if="node.badgeText" class="badge topology-badge">{{ node.badgeText }}</span>
-                <span v-if="node.metricsText" class="badge topology-badge">{{ node.metricsText }}</span>
-                <span v-if="node.issueCount" class="badge badge-red">⚠ {{ node.issueCount }} 处批注</span>
-                <span v-if="node.status === 'changed'" class="badge badge-red">直接改动</span>
-                <span v-else-if="node.status === 'affected'" class="badge badge-amber">波及影响</span>
+        <g :key="stageKey" class="topology-stage" :class="stageTransition">
+          <g class="topology-content" :transform="`translate(${camera.x} ${camera.y}) scale(${camera.scale})`">
+            <g v-for="edge in visibleEdges" :key="edge.id" class="topology-edge" :class="{ 'edge-active': edge.active, 'edge-muted': edge.muted }"
+              :data-from="edge.from" :data-to="edge.to" :aria-hidden="edge.anchor ? undefined : true"
+              :role="edge.anchor ? 'button' : undefined" :tabindex="edge.anchor ? 0 : undefined"
+              :aria-label="edge.anchor && `查看${edge.label}源码 ${edge.anchor.path}:L${edge.anchor.line}`"
+              @click="edge.anchor && emit('openSource', edge.anchor)"
+              @keydown.enter.prevent="edge.anchor && emit('openSource', edge.anchor)"
+              @keydown.space.prevent="edge.anchor && emit('openSource', edge.anchor)">
+              <path :d="edge.path" :marker-end="`url(#${markerId}${edge.active ? '-active' : ''})`" />
+              <path v-if="edge.anchor" :d="edge.path" class="edge-hit" />
+              <text v-if="edge.label" :x="edge.x" :y="edge.y" dy="-.42em" text-anchor="middle">{{ edge.label }}</text>
+            </g>
+            <foreignObject v-for="node in graph.nodes" :key="node.id"
+              :x="node.x - cardWidth / 2" :y="node.y - node.height / 2" :width="cardWidth" :height="node.height"
+              class="topology-node" :data-id="node.id"
+              @pointerenter="hoveredId = drag?.moved ? '' : node.id" @pointerleave="hoveredId = ''">
+              <div xmlns="http://www.w3.org/1999/xhtml" class="topology-card"
+                :class="[node.status, node.tone ? `tone-${node.tone}` : undefined, { selected: node.id === selectedId }]"
+                @click="selectNode($event, node)" @dblclick="node.canDrillDown && drillDown(node.id)">
+                <button type="button" class="topology-title" :title="node.title" :aria-pressed="node.id === selectedId">{{ node.title }}</button>
+                <p class="topology-subtitle" :title="node.subtitle">{{ node.subtitle }}</p>
+                <div v-if="node.badgeText || node.metricsText || node.issueCount || (node.status && node.status !== 'normal')" class="topology-badges">
+                  <span v-if="node.badgeText" class="badge topology-badge">{{ node.badgeText }}</span>
+                  <span v-if="node.metricsText" class="badge topology-badge">{{ node.metricsText }}</span>
+                  <span v-if="node.issueCount" class="badge badge-red">⚠ {{ node.issueCount }} 处批注</span>
+                  <span v-if="node.status === 'changed'" class="badge badge-red">直接改动</span>
+                  <span v-else-if="node.status === 'affected'" class="badge badge-amber">波及影响</span>
+                </div>
+                <ul v-if="node.fields?.length" class="topology-fields">
+                  <li v-for="field in node.fields.slice(0, 4)" :key="field.name">
+                    <span :title="field.name">{{ field.name }}{{ field.primary ? ' · 主键' : '' }}</span>
+                    <code :title="field.type">{{ field.type }}</code>
+                  </li>
+                </ul>
+                <button v-if="node.canDrillDown" class="topology-drill" type="button" @click.stop="drillDown(node.id)" @dblclick.stop>
+                  <span>{{ node.drillLabel || '查看内部结构' }}</span>
+                  <span class="drill-chevron" aria-hidden="true">›</span>
+                </button>
               </div>
-              <ul v-if="node.fields?.length" class="topology-fields">
-                <li v-for="field in node.fields.slice(0, 4)" :key="field.name">
-                  <span :title="field.name">{{ field.name }}{{ field.primary ? ' · 主键' : '' }}</span>
-                  <code :title="field.type">{{ field.type }}</code>
-                </li>
-              </ul>
-              <button v-if="node.canDrillDown" class="btn btn-sm topology-drill" type="button"
-                @click.stop="emit('drillDown', node.id)" @dblclick.stop>下钻展开 ↘</button>
-            </div>
-          </foreignObject>
+            </foreignObject>
+          </g>
         </g>
       </svg>
       <p v-if="!nodes.length" class="topology-empty empty-box">{{ emptyText }}</p>
@@ -339,18 +377,27 @@ function preventDragClick(event: MouseEvent) {
   min-height: 40px; padding: 4px 10px; border-bottom: 1px solid var(--border); overflow-x: auto;
 }
 .topology-navigation, .topology-tools, .topology-tool-group, .topology-crumbs { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
-.topology-navigation, .topology-tools { flex: none; gap: 8px; }
+.topology-navigation, .topology-tools { gap: 8px; }
+.topology-navigation { min-width: 0; overflow-x: auto; }
+.topology-tools { flex: none; }
 .topology-up, .topology-controls [aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
-.topology-up { font-weight: 650; }
+.topology-up { font-weight: 600; padding-inline: 7px; }
+.topology-level { background: var(--subtle); color: var(--secondary); font-size: 11.5px; border-radius: 999px; padding: 3px 9px; }
+.topology-hint { margin-left: 4px; font-size: 11.5px; color: var(--muted); }
 .topology-crumbs button { max-width: 128px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.topology-crumbs [aria-current] { color: var(--primary); }
+.topology-crumbs [aria-current] { color: var(--primary); font-weight: 750; }
 .topology-scale { justify-content: center; min-width: 47px; font-variant-numeric: tabular-nums; }
 .topology-viewport { position: relative; }
 .topology-svg {
   display: block; width: 100%; height: clamp(460px, calc(100vh - 178px), 840px); touch-action: none;
   cursor: grab; user-select: none; background: radial-gradient(var(--canvas-dot) 1px, transparent 1px) 0 0 / 18px 18px var(--canvas-bg);
 }
-.topology-svg.dragging, .topology-svg.dragging .topology-card { cursor: grabbing; }
+.topology-svg.dragging, .topology-svg.dragging .topology-card, .topology-svg.dragging button { cursor: grabbing; }
+.topology-stage { transform-box: view-box; transform-origin: 50% 50%; }
+.topology-stage.stage-in { animation: stage-in .2s ease-out; }
+.topology-stage.stage-back { animation: stage-back .2s ease-out; }
+@keyframes stage-in { from { opacity: 0; transform: scale(.95); } to { opacity: 1; transform: scale(1); } }
+@keyframes stage-back { from { opacity: 0; transform: scale(1.04); } to { opacity: 1; transform: scale(1); } }
 .topology-empty { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; }
 .topology-edge { transition: opacity .15s ease; }
 .topology-edge path { fill: none; stroke: var(--edge-stroke); stroke-width: 1.6; }
@@ -365,8 +412,9 @@ function preventDragClick(event: MouseEvent) {
 .topology-edge.edge-active .edge-hit { stroke-width: 20px; }
 .topology-node { overflow: visible; }
 .topology-card {
+  display: flex; flex-direction: column; cursor: pointer; transition: border-color .16s, box-shadow .16s;
   height: 100%; padding: 9px 12px; overflow: hidden; border: 1px solid var(--tone-border, var(--border)); border-inline-start: 4px solid var(--card-stripe, var(--border-strong));
-  border-radius: 9px; background: var(--tone-card-bg, var(--surface)); box-shadow: var(--card-shadow); cursor: grab;
+  border-radius: 10px; background: var(--tone-card-bg, var(--surface)); box-shadow: var(--card-shadow);
 }
 .topology-card.changed {
   --card-stripe: var(--red-border); --tone-badge-bg: var(--red-bg); --tone-badge-fg: var(--red-fg); --card-highlight: var(--red-border);
@@ -377,7 +425,11 @@ function preventDragClick(event: MouseEvent) {
   background: var(--amber-soft); border-color: var(--amber-border);
 }
 .topology-card.normal { border-color: var(--green-border); border-inline-start-color: var(--card-stripe, var(--green-border)); }
-.topology-card:hover, .topology-card.selected { box-shadow: inset 0 0 0 1px var(--card-highlight, var(--accent)), var(--card-shadow); }
+.topology-card.selected { box-shadow: inset 0 0 0 1px var(--card-highlight, var(--accent)), var(--card-shadow); }
+.topology-card:is(:hover, :focus-within) {
+  border-color: var(--card-highlight, var(--card-stripe, var(--accent)));
+  box-shadow: 0 5px 14px var(--focus-ring), var(--card-shadow);
+}
 .topology-title, .topology-fields li > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .topology-title { display: block; max-width: 100%; padding: 0; background: none; border: 0; text-align: left; font-size: 14px; font-weight: 700; }
 .topology-subtitle { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; color: var(--muted); font-size: 12.5px; }
@@ -387,7 +439,20 @@ function preventDragClick(event: MouseEvent) {
 .topology-fields { padding: 0; margin: 4px 0 0; list-style: none; }
 .topology-fields li { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; font-size: 11px; line-height: 20px; border-top: 1px solid var(--border-soft); }
 .topology-fields code { justify-self: end; max-width: 100%; color: var(--muted); }
-.topology-drill { margin-top: 5px; }
+.topology-drill {
+  display: flex; align-items: center; justify-content: space-between; flex: none;
+  margin: auto -12px -9px; padding: 0 13px; height: 32px; border: 0; border-top: 1px solid var(--tone-border, var(--border-soft));
+  font-size: 12px; font-weight: 600; color: var(--tone-badge-fg, var(--accent)); background: transparent;
+  transition: background .16s;
+}
+.topology-drill:focus-visible { outline-offset: -3px; }
+.drill-chevron { font-size: 20px; line-height: 1; transition: transform .16s ease-out; }
+.topology-card:is(:hover, :focus-within) .topology-drill { background: var(--tone-badge-bg, var(--accent-soft)); }
+.topology-card:is(:hover, :focus-within) .drill-chevron { transform: translateX(3px); }
+@media (prefers-reduced-motion: reduce) {
+  .topology-stage.stage-in, .topology-stage.stage-back { animation: none; }
+  .topology-card, .topology-drill, .drill-chevron, .topology-edge { transition: none; }
+}
 @media (max-width: 680px), (max-height: 540px) {
   .topology-svg { height: clamp(240px, 58dvh, 520px); }
   .topology-controls, .topology-tools, .topology-tool-group { flex-wrap: wrap; gap: 5px; }
