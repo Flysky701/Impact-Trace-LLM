@@ -1,125 +1,67 @@
 # 本机启动与开发
 
-公司内网和团队共享实例使用 [Docker 服务端部署](server-deployment.md)。本页说明 Windows 开发环境及单机演示的运行方法。
+本页适用于 Windows PowerShell 单机演示。团队共享实例使用[服务器部署](server-deployment.md)。本机模式支持演示账号快速切换，只在回环地址使用。
 
-## 首次安装（Windows PowerShell）
+## 首次安装
 
-在仓库根目录运行，需要 Python 3.13、Node 24 和 Git：
+准备 Python 3.13、Node 22、npm 和 Git。以仓库根目录为起点，安装[开发依赖](../backend/requirements.lock)、[分析依赖](../backend/requirements-analysis.txt)并构建正式前端。
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r backend/requirements.lock -r backend/requirements-analysis.txt
-Set-Location frontend
+Push-Location frontend
 npm.cmd ci
 npm.cmd run build
-Set-Location ..
-```
-
-后端完整依赖固定在 `backend/requirements.lock`，前端固定在 `frontend/package-lock.json`。后端原始依赖清单为 `backend/requirements.in`。未来更新依赖后重新执行测试，不以安装成功替代兼容验证。
-
-## 启动演示
-
-```powershell
+Pop-Location
 .\scripts\start-local.ps1
 ```
 
-打开 <http://127.0.0.1:8765>。脚本先初始化演示账号，再启动服务，按 Ctrl+C 停止。若 PowerShell 执行策略限制脚本，可以按下面的等效命令启动，无需改变系统策略：
+打开 <http://127.0.0.1:8765>，按 Ctrl+C 停止。端口被占用时可用 `.\scripts\start-local.ps1 -Port 8876`。脚本在启动前检查 `.venv/Scripts/python.exe`、`frontend/dist/index.html` 和端口，初始化账号后启动 Uvicorn，透传服务异常退出码并恢复终端原有环境。
 
-```powershell
-Set-Location backend
-..\.venv\Scripts\python.exe -m app.bootstrap
-..\.venv\Scripts\python.exe -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8765
-```
+[bootstrap.py](../backend/app/bootstrap.py) 在本机补建缺失的 `admin`、`developer`、`reviewer`。首次凭据写入 `data/local/demo-credentials.txt`，再次启动保留已有密码。不要把演示凭据或该目录交付给他人。
 
-首次启动会创建 `developer` 和 `reviewer` 两个本机演示账号，初始密码均为 `12345678`。账号信息保存在本机 `data/local/demo-credentials.txt`，再次启动会沿用已有密码。平台只监听回环地址。
+## 环境变量与优先级
 
-### 设置全站 AI 模型
+已有根目录 `.env` 时直接复用。首次自定义配置可参考 [.env.example](../.env.example)。[Settings.from_env](../backend/app/config.py) 优先读取进程环境，再读文件。相对路径以启动后端时的 `backend/` 为工作目录。若复用其他部署留下的 `.env`，先确认数据库和仓库根目录指向本机资源。
 
-系统管理员负责全站模型地址、密钥、探测和连接测试。部署负责人首次设置时，在项目根目录打开 PowerShell，运行以下命令并按提示输入自己选择的密码。
-
-```powershell
-Set-Location backend
-..\.venv\Scripts\python.exe -m app.bootstrap --create-admin admin
-```
-
-用新账号登录，在「系统设置 → 管理模型」选择协议，填写服务地址和密钥，点击「读取模型列表」，选择模型后保存。开发者和审核者使用所属项目的 AI 功能。
+| 变量 | 本机与服务器的含义 |
+| --- | --- |
+| `IMPACT_MODE` | [启动脚本](../scripts/start-local.ps1)固定为 `local`，Compose 固定为 `server`。 |
+| `IMPACT_DATABASE_URL` | 直接运行默认使用 `data/<模式>/impacttrace.db`。本机相对 URL 示例为 `sqlite:///../data/local/impacttrace.db`。 |
+| `IMPACT_REPOSITORY_ROOTS` | 后端实际读取的仓库根目录列表。Windows 用分号，Linux/macOS 用冒号。启动脚本保留 `data/local` 并追加、去重自定义目录。`IMPACT_ALLOWED_ROOTS` 在本版本不生效。 |
+| `IMPACT_SECURE_COOKIES` | 可设 `0` 或 `1`。直接运行时默认仅在 server 且公开地址为 HTTPS 时开启。本机 HTTP 不要强制开启。 |
+| `IMPACT_PUBLIC_URL` | server 必须指定浏览器使用的协议、主机和非默认端口，不含路径。跨机部署时沿用 localhost 会导致 Host 校验返回 400。 |
+| `IMPACT_OPENAI_PROXY` | 仅用于 `api.openai.com`，无需代理时不设置。容器入口会移除空值。 |
+| `IMPACT_LLM_PROVIDER`、`IMPACT_LLM_BASE_URL`、`IMPACT_LLM_API_KEY`、`IMPACT_LLM_MODEL` | 直接启动的模型预设，已保存的系统设置优先。未配置密钥时仍可进行静态分析。 |
 
 ## 接入 TinyDB
 
-已有 `data/local/tinydb/` 时直接使用。新环境从根目录取得样例：
+已有完整克隆时沿用。新环境在仓库根目录执行以下命令，保留完整 Git 历史。
 
 ```powershell
-git clone --no-checkout https://github.com/msiemens/tinydb.git data/local/tinydb
+git clone https://github.com/msiemens/tinydb.git data/local/tinydb
+(Resolve-Path -LiteralPath data/local/tinydb).Path
 ```
 
-开发者登录后点击“接入项目”，填写名称和该目录的绝对路径，选择 `reviewer` 作为审核者。读取提交后，点击提交和文件即可查看固定版本源码。审核者只能看到分配给自己的项目，不能创建项目。Git 读取不要求检出文件，也不会执行仓库代码。
+使用 `developer` 登录，点「接入仓库」，填名称和输出的绝对路径，指定 `reviewer` 并确认。进入「架构拓扑」浏览项目，或在「合并请求」新建固定双提交对比。完整 SHA 与静态复查命令见[样例验证](sample-validation.md)。Git 工作区的提交、分支和暂存操作会改变实际副本，演示历史分析无需执行这些操作。
 
-默认允许接入 `data/local/`（若本机存在 `D:\Project`，`start-local.ps1` 也可将其加入允许目录）。如需自定义目录，可复制 `.env.example` 为 `.env` 并修改 `IMPACT_REPOSITORY_ROOTS`。未配置模型时，仍可浏览架构、创建 PR 和审核代码。
+## 模型和开发模式
 
-## 开发模式
+本机 `admin`、`user`、`developer` 可点「AI 模型」配置全站模型，`reviewer` 无配置权限。支持 OpenAI 兼容协议（含 DeepSeek）、Anthropic、Gemini 和自定义 Base URL。只向获授权的服务发送相关内容。连接测试和实际生成可能消耗额度。系统设置可能将 API Key 存入 SQLite，勿分享本机数据目录。
 
-后端按上面的命令启动，前端在另一个终端运行 `npm.cmd run dev`。浏览器访问 Vite 输出的本机地址，`/api` 由 Vite 代理到 8765 端口。当前不开放跨站接口权限。
+开发前端时保持后端监听 8765，另开终端在 `frontend/` 执行 `npm.cmd run dev`，访问 Vite 打印的本机地址。`/api` 由 Vite 代理至 `127.0.0.1:8765`。使用 FastAPI 同源页面检查新界面前，重新运行 `npm.cmd run build`。
 
-## 验证
+局部修改可在 `backend/` 运行 `..\.venv\Scripts\python.exe -m pytest tests/test_analysis_engine.py -k also_changed`，或在 `frontend/` 运行 `npm.cmd run test -- tests/FlowDiffCanvas.test.ts`。完整命令、分支覆盖率以及自包含浏览器测试与当前副本的区别见[测试方案](testing-plan.md)。
 
-日常开发沿用全局分级规则：局部行为修改只运行相关测试文件或用例，文档/文案小改检查实际效果即可。后端可向 `pytest` 传入相关文件或 `-k` 选择条件；前端使用 `npm.cmd run test -- <相关测试文件>`。不必在每次修改后同时运行构建、完整覆盖率和浏览器流程。
+## 早期 Kotlin 离线实验
 
-以下是阶段合入、课程最终验收或确有全局影响时使用的完整命令。覆盖率 ≥75% 的课程要求不变。
+[离线查看器](../frontend/demo/index.html)配合 [LimingjieDesktop 配置](../analysis/profiles/limingjie.json)保留实验记录。手工整理的场景顺序仅适用于该样例。正式工作台入口在 [frontend/src/App.vue](../frontend/src/App.vue)，Kotlin 分析已接入工作台。
 
-后端，在项目根目录先创建临时父目录，再运行：
-
-```powershell
-New-Item -ItemType Directory -Force tmp | Out-Null
-Set-Location backend
-..\.venv\Scripts\python.exe -m pytest --basetemp=../tmp/pytest-foundation --cov=app --cov-report=term-missing --cov-report=xml --cov-report=html
-```
-
-`--basetemp` 是测试专用目录，pytest 会清理其中内容，不要在里面保存个人文件。测试创建独立 Git 仓库和临时数据库，不修改演示数据。覆盖统计包括整个 `app/`，行覆盖率门槛为 75%。
-
-前端：
+如需复看，用实际样例目录替换下方路径。生成的 `analysis.json` 含源码，仅在本机查看。
 
 ```powershell
-Set-Location frontend
-npm.cmd run build
-npm.cmd run test:coverage
-```
-
-统计 `src/` 中全部 TypeScript 与 Vue 源码，行覆盖率门槛为 75%。此阶段指标只针对已实现模块，不能代表未来完整系统覆盖率。分支报告将在后续测试配置中独立补充，避免与行覆盖率门槛混算。
-
-跨页面流程、登录或角色权限发生变化，以及正式演示验收时，按影响选择 `frontend/e2e/` 中的浏览器用例；无需因无关文案或局部修改运行完整流程。需要完整验收时，先启动演示服务、准备 TinyDB 和账号，再在前端目录运行 `npx.cmd playwright test`。默认使用本机 Edge；这项检查会在演示数据库中创建或复用“TinyDB 演示”项目并分配给审核者，截图放在 `reports/generated/`。
-
-## 离线代码图谱 Demo
-
-当前实验使用 `D:\Project\LimingjieDesktop`，只读取源码和 Git 对象，不构建/启动项目，也不连接模拟器或模型。分析器与查看器在本仓库维护，生成结果默认写入被 Git 忽略的 `reports/generated/limingjie-demo/`。
-
-在本仓库根目录执行：
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r backend/requirements-analysis.txt
-.\.venv\Scripts\python.exe scripts/analyze_repository.py D:\Project\LimingjieDesktop
+.\.venv\Scripts\python.exe scripts/analyze_repository.py 'C:\repos\LimingjieDesktop' --base HEAD --head WORKTREE
 .\.venv\Scripts\python.exe -m http.server 8878 --bind 127.0.0.1 --directory reports/generated/limingjie-demo
 ```
 
-打开 <http://127.0.0.1:8878/>。页面提供场景/函数活动图、前后对照、旧图标红、模块依赖、文件与函数检索、源码与调用候选、Room 表和外键，以及维护热点与人工审阅建议。必须通过本机 HTTP 地址打开，直接打开 HTML 文件不能读取相邻 JSON。
-
-默认基准为 `HEAD`，目标为 `WORKTREE`；提交引用解析为完整 SHA，工作区结果标记采集时间，刷新页面读取保存结果，不自动重扫。需要更新源码后重新分析时，再运行同一分析命令。也可指定两个提交：
-
-```powershell
-.\.venv\Scripts\python.exe scripts/analyze_repository.py D:\Project\LimingjieDesktop --base HEAD~1 --head HEAD
-```
-
-范围由 `analysis/profiles/limingjie.json` 决定：五个桌面模块、shared 实际复用的 Android 源码、独立统计的测试源码。解析上游排除清单，机械派生文件明确展示原始来源，不执行 Gradle。目录配置可扩展到其他 Kotlin 仓库；目前页面模块布局、中文场景和人工建议针对本样例，不声称可自动理解任意项目。
-
-`analysis.json` 包含两版源码、声明、调用候选、导入边、构建边、活动结构、Room 实体、变化行范围和解析诊断；页面资产来自 `frontend/demo/`。结构化函数活动与 Room 图自动提取，场景的中文分组和先后顺序经人工核对。变更身份包括文件、词法容器、扩展接收者和参数，尚不匹配跨文件移动/重命名；换行格式差异不会标为代码变化。调用候选不是编译器已确认的调用边，回调不会直接展平成运行顺序。
-
-首个真实样例：`cc9bcec5acc8f2855a37536d536f7ee37f45a7f8` → 当时工作区，290 个生产源码文件、64,616 行、222 个测试文件；3 个文件、5 个函数声明变化；9 张表、8 条显式外键。25 个文件仍有语法恢复位置，页面列出缺口，统计不等于完整语义分析。没有导入覆盖率报告或执行目标测试，覆盖率保持空值。
-
-5 项定向测试覆盖语法活动、Room 关系、行差异、同名函数身份，以及含 CRLF 的临时 Git 仓库比较：
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest -c backend/pyproject.toml backend/tests/test_code_graph.py -q --basetemp=tmp/graph-tests
-```
-
-这些是分析器测试，与目标项目的 222 个测试文件无关。基础应用无需安装可选解析依赖；未安装时跳过这组 Demo 测试。DeepSeek 适配与真实请求尚未实现，提供凭据后也需先明确真实付费调用的授权额度。
-
-解析器使用 [Tree-sitter Python](https://tree-sitter.github.io/py-tree-sitter/)、[Kotlin grammar](https://github.com/tree-sitter-grammars/tree-sitter-kotlin) 和 [language-pack](https://github.com/xberg-io/tree-sitter-language-pack) 的锁定版本；逐文件选取语法恢复范围更小的结果，未解决的位置保留诊断。
+浏览器打开 <http://127.0.0.1:8878/>。刷新读取保存的结果，修改样例后需重新生成。实验输出和样例仓库不随源码打包。

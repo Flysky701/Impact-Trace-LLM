@@ -1,47 +1,73 @@
-# 测试与覆盖率方案
+# Option B 测试与覆盖率
 
-日期：2026-10-02。状态：用户确认课程仅规定覆盖率 ≥75%；当前仓库浏览骨架已通过后端 15 项、前端 17 项和浏览器流程 1 项测试。后端行覆盖率 99.06%、前端 99.02%；仅针对已实现代码，未实现功能不在本次结果中。
+[验收证据总表](verification-evidence.md)把功能、用例、源码与验收记录对应起来。本页说明平台覆盖率如何生成和判定。局部开发按影响选择用例，文档修改只检查引用、内容和变更范围。
 
-## 使用范围
+## 自动化验收基线
 
-本方案列出阶段与最终验收标准；日常开发的测试强度和审批沿用全局规则。局部改动优先选相关用例，文档/文案小改不运行全套矩阵；只有明确跨模块影响或正式验收时才扩大范围。课程要求的前后端行覆盖率分别 ≥75% 不变，不作为每次编辑后的重复统计任务。
+下表为终版主仓全量实测基线。两端的覆盖分母为平台自有业务源码。目标仓库、静态测试线索、审核者填写的结果和 Playwright 流程均不进入这两组单测统计。
 
-## 统计口径
+| 平台范围与工作目录 | 实测命令 | 通过数 | 行覆盖率 | 分支覆盖率 |
+| --- | --- | --- | --- | --- |
+| `backend/` 的 `app/` | `pytest --cov=app --cov-branch` | 211 passed | **94.75%**（3,949 / 4,168） | **87.54%**（1,553 / 1,774） |
+| `frontend/` 的 `src/**/*.{ts,vue}` | `npm run build` 后执行 `npm run test:coverage` | 101 passed，8 个测试文件 | **91.27%**（2,017 / 2,210） | **82.05%**（2,614 / 3,186） |
 
-- 后端自有业务源码 `backend/app/**/*.py` 的行覆盖率 ≥75%。采集整个源码目录，包括尚未被测试导入的文件。
-- 前端自有业务源码 `frontend/src/**/*.{ts,vue}` 的行覆盖率单独 ≥75%。使用显式 include，避免仅统计测试加载的文件。
-- 同时报告分支覆盖率，用它检查异常路径；初版不把分支值与行值混为同一指标。后端门槛从覆盖报告的行计数单独判断，启用分支统计后不直接把混合总数称为行覆盖率。
-- 前后端分别达标，不用后端较高的覆盖率抵消前端不足；报告列出可执行行、已覆盖行及比例。
-- 排除测试本身、第三方依赖、构建产物、纯类型声明和演示仓库；工具脚本不属于应用覆盖分母，但须保留复现验证。配置中写明排除规则，不能排除认证、存储、模型适配等难测业务代码。
-- 最终保存机器可读及 HTML 报告、源码提交 SHA、运行命令和失败用例；依赖安装后落实具体测试配置与门槛命令。
+- [后端配置](../backend/pyproject.toml)指定源目录 `app` 并开启 `branch = true`。行覆盖率取 Cobertura 的 `lines-covered / lines-valid`，分支取 `branches-covered / branches-valid`。不要用 pytest-cov 的行与分支混合总数替代行指标。
+- [前端配置](../frontend/vite.config.ts)用 jsdom、Vitest 与 V8，显式包含 `src/**/*.{ts,vue}`。用 `coverage-summary.json` 的 `total.lines`、`total.branches` 计数独立计算。构建包含 `vue-tsc --noEmit` 和 Vite 打包。
+- [门禁脚本](../scripts/check_coverage.py)仅依赖 Python 标准库，跨平台读取两份报告。**后端和前端行覆盖率各自 ≥75%**，不能相互抵消。分支覆盖率默认报告，可另设 `--min-branch-coverage`。未达门槛返回 1，报告缺失或格式无效时报错。
 
-## 关键验证矩阵
+## 复现命令
 
-| 范围 | 验证场景 | 检查重点 |
+按[本机开发](local-development.md)安装依赖后，在根目录使用已激活的 Python 3.13 环境和 Node 22。下列命令比实测简写增加 XML 输出，以便门禁读取。
+
+```sh
+cd backend
+python -m pytest --cov=app --cov-branch --cov-report=term-missing --cov-report=xml:coverage.xml
+cd ../frontend
+npm ci
+npm run build
+npm run test:coverage
+cd ..
+python scripts/check_coverage.py --min-line-coverage 75
+```
+
+[CI 工作流](../.github/workflows/ci.yml)响应 push、pull_request 和手动触发。后端安装 `requirements.lock` 与 `requirements-analysis.txt`，由配置开启分支统计并写出 `backend/coverage.xml`。前端安装锁定依赖，构建并生成 `frontend/coverage/coverage-summary.json`。两个作业在各自目录分别执行 `python ../scripts/check_coverage.py --only backend --min-line-coverage 75` 和 `--only frontend` 对应命令。若 Vitest 已写报告但门槛失败，前端作业仍可打印门禁结果。
+
+## 定向验证矩阵
+
+| 变更范围 | 首选验证入口 | 要核对的行为 |
 | --- | --- | --- |
-| 登录与角色 | 正确/错误密码、过期会话、未登录、角色越权、无项目权限 | 服务端拒绝未授权操作，不只隐藏按钮；凭据不出现在日志 |
-| Git 与快照 | 正常 SHA、无效引用、无变化、路径带空格、读取失败 | 版本固化正确，不改动用户工作区，不执行仓库脚本 |
-| 解析 | 普通函数、类方法、导入别名、嵌套作用域、同名符号、语法错误 | 源码范围与限定名称正确；未知调用不会被伪装成确定边 |
-| 变更与图谱 | 新增、删除、重命名候选、两个版本同名实体 | 删除依赖查旧图，新增查新图，快照互不污染 |
-| 传播 | 一跳/多跳、多调用者、循环、深度/数量截断 | 反向方向正确、不会无限遍历；保留证据及截断提示 |
-| 模型适配 | 正常响应、超时、额度不足、错误引用、认证过期 | 静态结果保留；无效证据被标识；不会无限重试或重复收费 |
-| 报告与审核 | 填写/更新风险、手动测试结果、重开历史报告 | 关联正确任务，记录操作者与时间；查看历史不触发新模型调用 |
-| 前端交互 | 图节点选中、版本切换、表单校验、错误与部分完成状态 | 展示与后端状态一致，源码指向正确提交，角色操作正确 |
+| 权限与持久化 | [test_option_b_apis.py](../backend/tests/test_option_b_apis.py)、[test_server_mode.py](../backend/tests/test_server_mode.py) | 旧 SQLite 补列、密码重置撤销会话、项目权限、403/404、Host 与同源检查 |
+| Git 与版本 | [test_git_service.py](../backend/tests/test_git_service.py)、[test_pull_requests.py](../backend/tests/test_pull_requests.py) | 同仓库写锁、禁外部差异与本地钩子、PR 三个 SHA、旧图和补丁同基准 |
+| 双语言分析 | [test_analysis_engine.py](../backend/tests/test_analysis_engine.py)、[test_code_graph.py](../backend/tests/test_code_graph.py) | 装饰器、嵌套边界、Gradle、Room、控制流、跨版本隔离、循环、3 层与 25 项截断、超 2 MiB 文件 |
+| 模型与问答 | [test_workbench.py](../backend/tests/test_workbench.py)、[test_chat_sessions.py](../backend/tests/test_chat_sessions.py)、引擎及接口用例 | 模拟多协议、锚点过滤、异常降级、同提交历史过滤、已有测试保留。模拟结果不证明真实账号可用。 |
+| 目标仓库检查 | [test_coverage_service.py](../backend/tests/test_coverage_service.py)、[ChecksView.test.ts](../frontend/tests/ChecksView.test.ts) | 五类输入、拒绝 XML 声明中的 DOCTYPE / ENTITY、五态、分母及 head 未覆盖行回源 |
+| 审核与导出 | [ReviewView.test.ts](../frontend/tests/ReviewView.test.ts)、[test_export_service.py](../backend/tests/test_export_service.py)、接口用例 | `passed`、`failed`、`blocked`、`not_run` 均需非空说明，空白 422。并发审核后原地解释 409，重试关联、导出脱敏、读取零模型调用。 |
+| 图和源码 | [FlowDiffCanvas.test.ts](../frontend/tests/FlowDiffCanvas.test.ts)、[TopologyCanvasAndAdmin.test.ts](../frontend/tests/TopologyCanvasAndAdmin.test.ts)、[CodeExplorerPreview.test.ts](../frontend/tests/CodeExplorerPreview.test.ts) | 配对高亮、三模式、键盘定位、语义边与文件预览 |
+| 门禁本身 | [test_check_coverage.py](../backend/tests/test_check_coverage.py) | 两端独立阈值、分支报告、无效输入及退出状态 |
 
-模型单元测试模拟 HTTP 和 OAuth 响应，测试网络不依赖真实账号。首次真实连通与报告质量检查另作人工验收，不能用模拟结果代替。
+## 浏览器验收
 
-## 完整演示验收
+端到端浏览器验收通过 `frontend/` 下的 `npm run test:e2e`（对应 [Playwright 配置](../frontend/playwright.config.ts) 与 [workspace.spec.ts](../frontend/e2e/workspace.spec.ts)）运行，先确保已执行 `npm run build` 生成 `frontend/dist`。
 
-2026-11-06 新增设计的定向验收：前后流程分别绑定正确 SHA；旧图标红修改与删除，新增只作旧图注释；节点和边映射有歧义时提示；原图、流程、diff 与证据定位一致。检查覆盖率时分别验证未导入、无可执行变更行、部分范围与版本不匹配，不能将这些状态显示为 0% 或测试通过。PR 模式接入后验证实际 merge-base 与旧图/diff 一致。上述正式能力尚未实现，不属于已有通过记录。
+Playwright 已重构为完全自包含流程：在独立端口（默认 `18765`，避免与本机 `8765` 冲突）自动拉起隔离的 FastAPI 后端、使用临时 SQLite 数据库和临时多文件 Python Git 仓库，零依赖本机共享 `data/local/` 或演示凭据文件。测试覆盖：
 
-1. 开发者导入 TinyDB，固定版本并查看模块及源码。
-2. 分析样例 A 或 B，核对变化实体和至少一条已人工核对的影响路径。
-3. 对一个可追溯的 AI 修改案例填写任务及已有操作记录；记录缺失的阶段，不补造过程。
-4. 在用户明确批准真实调用及费用范围后，生成一次真实模型解释，抽查证据引用并记录模型及调用状态；批准前使用模拟结果验证流程，不重复调用已验证且未受影响的付费步骤。
-5. 审核者确认风险并填写测试结果，再重新打开历史记录。
-6. 演示模型不可用时的基础报告和越权请求拒绝。
-7. 自动化测试及覆盖率门槛通过，补充小型自建样例检查新增、删除、循环和无变化。
+- 开发者登录、接入仓库并分配审核者、架构拓扑 L1/L2/L3 下钻与数据模型视图；
+- 固定 SHA 代码浏览、源码行高亮及文件预览；
+- 固定双提交对比（`commit_compare`）验证影响清单与 `alsoChanged`「自身也有改动」徽章；
+- 「前后流程图 Diff」中 `FlowDiffCanvas` 的前后对照 / 旧图标红 / 原始旧图三模式与点击跳源码；
+- 「检查与覆盖率」导入真实 Cobertura XML 覆盖率报告、核对变更行覆盖率与未覆盖行跳转、校验已有测试线索与模型建议分区；
+- Markdown / JSON 脱敏导出、`ai_change` 原始操作日志与缺失阶段录入，以及开发者审核区只读；
+- 切换审核者账号验证禁止分析与导入覆盖率、提交含必填未执行原因的 `not_run` 审核记录（标注「手动记录，平台未执行」）、刷新重开确认已审核任务冻结原地 AI 解读且零 `pageerror`；
+- `390×844` 窄屏响应式无横向溢出校验。
 
-精确率和召回率不以整个开源仓库为分母。若报告这些指标，必须提供人工标注集合与未解析范围；本阶段样例检查只说明选定场景的表现。
+端到端流程独立于 Vitest 单测统计和无头单元 CI 作业；课程现场的手工复核顺序另见[演示脚本](demo-scenario.md)。
 
-工具依据：[FastAPI 测试](https://fastapi.tiangolo.com/tutorial/testing/)、[pytest-cov 配置](https://pytest-cov.readthedocs.io/en/latest/config.html)、[Coverage.py 配置](https://coverage.readthedocs.io/en/latest/config.html)、[Vitest 覆盖率](https://vitest.dev/guide/coverage.html)。
+## 目标仓库报告的独立验收
+
+向 `POST /api/projects/{project_id}/coverage` 提交可解析的 Git 版本、来源、范围、采集时间和报告文本。`format=auto` 可识别 XML 或 JSON。支持 Cobertura XML、JaCoCo XML、coverage.py JSON、Vitest/Istanbul `coverage-final.json` 及自定义 JSON。自定义格式可用下列最小示例检查解析，文件与行号为演示数据。
+
+```json
+{"files":{"src/example.py":{"covered":[2,3],"missed":[5]}}}
+```
+
+`GET /api/projects/{project_id}/analyses/{task_id}/checks` 按 head 选择最新匹配报告。核对 `not_imported`、`revision_mismatch`、`not_applicable`、`partial`、`matched`。变更可执行行由 head 增改行与覆盖报告中已覆盖或漏测行求交，结果为 0..100 百分数。没有分母时保留空值。平台不运行目标测试，人工状态在页面和导出中标注「手动记录，平台未执行」。

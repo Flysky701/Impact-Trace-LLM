@@ -1,106 +1,92 @@
-# 概念架构草案
+# Option B 工作台架构
 
-状态：用于需求讨论的逻辑设计。模块划分不等同于独立服务或最终部署方案。
+[App.vue](../frontend/src/App.vue) 和 [FastAPI 入口](../backend/app/main.py) 组成同源 Web 应用。Vue 3、TypeScript、Vite 负责界面，Python 3.13 在请求内完成 Git 读取、静态分析、可选模型调用与持久化。SQLAlchemy 2.x 连接 SQLite。目标仓库保留在受限目录中，数据库存任务和可复查结果。
 
-已选实施基线：FastAPI 后端、Vue/TypeScript 前端和 Cytoscape.js 图展示；SQLite 保存用户、任务、报告及按版本区分的节点/边，Python 完成有限反向遍历。首批分析语言为 Python，解析使用 ast 与有限符号解析。详细边界见[实施方案](implementation-plan.md)与[ADR-0001](adr/0001-mvp-technology.md)。
+## 从浏览到审核
 
-课程原型需要支持两条入口：单版本的项目结构理解，以及关联 AI 修改任务的两个版本影响分析。建议以单应用、本地运行、单任务处理起步，后续根据演示需要补充能力。
-
-已确认提供 Web 界面、开发者和审核者两个角色及必要权限。开发者管理项目和发起分析，审核者确认风险、填写审核意见和手动测试结果；两者均可查看图谱与历史报告。先按本机启动、浏览器演示设计，最终是否需要服务器部署及认证实现方式仍待确定。LLM 可通过云端 API 接入，仅发送公开开源样例的相关片段。
-
-## 处理流程
-
-```mermaid
-flowchart TD
-    A[选择仓库及基准与目标提交] --> B[版本快照与代码差异]
-    B --> C[解析代码实体与依赖]
-    C --> D[带版本信息的代码知识图谱]
-    D --> K[单版本结构浏览与职责解释]
-    L[用户任务与已有 AI 操作记录] --> M[修改记录]
-    B --> M
-    M --> J
-    B --> E[变更实体映射]
-    D --> F[依赖传播与证据收集]
-    E --> F
-    F --> G[基础影响结果]
-    G --> H[LLM 解释与建议]
-    H --> I[证据引用校验]
-    I --> J[报告与源码定位]
-    G --> J
+```text
+浏览器 → FastAPI 会话、项目权限与版本校验 → git_service
+                                             ↓
+                      Python AST 或 Kotlin Tree-sitter 快照
+                       ↙                              ↘
+     topology_builder 单版本拓扑             repo_analyzer 双版本差异
+               ↓                          ↓                 ↘
+        repo_topologies           analysis_tasks      可选模型解读
+                                          ↓
+               coverage_reports → 检查聚合 ← review_records
+                                          ↓
+                              页面 / Markdown / JSON
 ```
 
-## 逻辑模块
+### API 清单
 
-| 模块 | 职责 | 主要输出 |
+按 HTTP 方法与路径计，[main.py](../backend/app/main.py) 定义 **61 个 `/api/...` 接口**。构建目录存在时挂载 `/assets` 并注册同源 SPA 入口 `GET /`，合计 **62 个路由装饰器**。不计框架自动文档、挂载和中间件。下表中 `P` 表示 `/api/projects/{project_id}`。
+
+| 分组 | 数量 | 入口与用途 |
+| --- | ---: | --- |
+| 会话与系统 | 18 | 健康、`/api/auth/*`、审核者、配置、可分配账号、本机切换、管理员账号与项目初始化、`/api/ai/status`、`/api/settings/llm` 及测试和模型列表 |
+| 项目与成员 | 7 | `/api/projects`、`P`、`P/members`，创建、读取、编辑及成员增删 |
+| Git 与文件 | 13 | `P/refs`、提交列表与详情、`P/git/*`、`P/files`、`P/source`、`P/source/pdf` |
+| 概览与架构 | 3 | `P/overview`、`P/overview/generate`、`P/topology` |
+| 覆盖率 | 2 | `GET` 和 `POST P/coverage` |
+| 分析和审核 | 8 | `P/analyses` 列表与创建，详情、重试、检查、导出、原地解读、追加审核 |
+| 便签 | 4 | `P/notes` 列表与创建、单条更新和删除 |
+| 问答 | 6 | `P/ask`、`P/chats` 列表与新建、会话读取与删除、`P/chats/messages` |
+
+### 任务与检查接口
+
+| 方法与路径 | 读取或写入的证据 |
+| --- | --- |
+| `POST /api/projects/{project_id}/analyses` | `pull_request`、`commit_compare` 或 `ai_change`，创建任务并返回详情。 |
+| `GET /api/projects/{project_id}/analyses/{task_id}` | 已存分析及追加审核，不触发模型。 |
+| `POST /api/projects/{project_id}/analyses/{task_id}/explain` | 对未审核的静态报告原地生成解释。已有审核或静态分析失败时返回 409。 |
+| `POST /api/projects/{project_id}/analyses/{task_id}/retry` | 复用原输入创建关联任务，可覆盖 `use_llm`。 |
+| `POST /api/projects/{project_id}/coverage` | 解析提交与报告内容，保存来源、采集时间、范围及逐文件数据。 |
+| `GET /api/projects/{project_id}/analyses/{task_id}/checks` | 汇总版本匹配、变更行、已有测试、建议及诊断。 |
+| `POST /api/projects/{project_id}/analyses/{task_id}/reviews` | 追加审核意见、结论和人工测试记录。 |
+| `GET /api/projects/{project_id}/analyses/{task_id}/export` | 查询参数 `format=markdown`（默认）或 `format=json`，离线脱敏导出。 |
+
+### 数据与迁移
+
+[models.py](../backend/app/models.py) 定义 **14 张业务表**。图的节点和边在分析时组织成内存结构，拓扑和任务结果以 JSON 持久化。
+
+| 归属 | 表 | 关键数据 |
 | --- | --- | --- |
-| 交互入口 | 接收分析请求并展示状态与报告 | 仓库标识、提交引用、分析配置 |
-| 身份与项目权限 | 登录、角色校验、项目及仓库管理 | 用户身份、角色与项目访问范围 |
-| 审核与历史记录 | 保存风险意见、手动测试结果和历史分析；关联操作者与版本 | 审核记录、测试状态和可回看的报告 |
-| 任务协调 | 固化提交版本，协调阶段执行并记录状态 | 分析任务与阶段日志 |
-| 仓库读取 | 获取明确版本的源码与差异，不执行被分析项目的脚本 | 源码快照和变更文件列表 |
-| 代码解析 | 提取实体、定位与可解析的关系，记录不支持项 | 实体、边、解析诊断 |
-| 图谱访问 | 按仓库及版本保存、查询结构化代码关系 | 图快照与关系查询结果 |
-| 结构说明 | 展示模块及文件关系，并结合源码说明主要职责 | 结构图、带依据的简短说明 |
-| 修改记录 | 关联用户任务、前后提交及人工附加的原始操作记录 | 修改任务与可核对的过程记录 |
-| 变更映射 | 将代码差异映射到两个版本的实体 | 新增、删除、修改及不确定匹配 |
-| 影响分析 | 按关系类型追踪依赖，保留路径与截断原因 | 影响候选集与证据集合 |
-| LLM 分析 | 基于受控证据生成语义解释和建议 | 带证据标识的解释草稿 |
-| 报告生成 | 校验证据引用并汇总状态、结果与局限 | 可浏览、可导出的影响报告 |
+| 身份与设置 | `users`、`sessions`、`system_settings`、`model_budgets` | 账号、登录令牌摘要、模型设置与用量预算 |
+| 项目 | `projects`、`project_members` | 仓库路径、所有者、审核者与显式成员权限 |
+| 结构 | `repo_overviews`、`repo_topologies` | `overview_json`、`topology_json`。固定拓扑按项目及解析后的 SHA 缓存，`WORKTREE` 绕过拓扑缓存，活动便签计数读取时叠加。 |
+| 分析与审阅 | `analysis_tasks`、`coverage_reports`、`review_records` | 输入与双版本、`result_json`、覆盖率逐文件数据、追加式审核 |
+| 上下文 | `maintenance_notes`、`chat_threads`、`chat_messages` | 关联对象的便签、项目内个人会话及消息版本元数据 |
 
-实际实现可以先在单一应用中组织这些模块；是否需要任务队列、独立图数据库或服务拆分，取决于后续验证。
+SQLite 初始化读取 `PRAGMA table_info(analysis_tasks)`，仅为缺失列执行 `ALTER TABLE ... ADD COLUMN`，补齐 `parent_task_id`、`error_message`、`llm_meta_json`、`raw_log_source`、`missing_stages`。旧便签表也按列检查。读取旧任务时补诊断默认值和空测试列表。部署前保留[卷备份](server-deployment.md)。
 
-## 多语言适配思路
+## 快照、控制流和影响
 
-各语言解析器输出相同格式的实体、关系、源码位置和诊断信息，图谱与界面使用这一公共格式。每个解析器明确声明可提取的实体及关系能力，不能因支持文件语法就宣称支持完整调用分析。
+1. **比较基准**。[git_service.py](../backend/app/git_service.py) 将引用解析为 SHA。双提交直接比较 base 和 head。站内 PR 固定目标尖端 `base_tip_sha`、共同祖先 `base_sha` 和来源 `head_sha`，以共同祖先为旧图及文件差异基准。工作区预审保留 `head_sha="WORKTREE"`，记录当时分析结果，之后工作区源码仍可变化。
+2. **解析分派**。[repo_analyzer.py](../backend/app/repo_analyzer.py) 按仓库配置和文件特征选择语言。两版分别读取。单个分析文件超过 2 MiB 跳过并记录 `diagnostics.skippedFiles`。Python 最多 2,000 个文件，Kotlin 读源上限 5,000 个。解析失败路径归入 `parseErrorFilePaths`。`unresolvedCallCount` 给出两版总数，`unresolvedCalls` 仅返回前 50 条。
+3. **Python AST**。[python_graph.py](../backend/app/python_graph.py) 从最早装饰器行开始计算函数指纹，`_owned_nodes` 统计本作用域调用时跳过嵌套函数、异步函数和内部类，避免扁平遍历误归属。控制流覆盖 `if/else`、`for/while`、`try/except/finally`、`return/raise/break/continue`。`match`、`with`、推导式、嵌套定义与深层语句按折叠规则处理。Python lambda 保留在所在表达式，未单建回调执行图。
+4. **Kotlin Tree-sitter**。[code_graph.py](../backend/app/code_graph.py) 保存 `buildFiles` 源文，生成 Gradle 变更补丁，处理条件、`do-while`、异常分支等。`when` 和 lambda 等复杂结构标注折叠边界。提取 Android/Room 实体字段与外键，不执行 Gradle 或推断协程调度顺序。
+5. **流程差异**。`analyze_change` 按符号身份配对，同文件签名变化可按唯一限定名回退。最多选 10 个变更的非测试函数。每个 `flowComparisons` 条目包含兼容字段 `beforeSteps` / `afterSteps` 和 `flowGraph`。`_control_flow` 用实际分支、回边、异常与退出连接生成 base/head 节点和边。`_align_nodes` 标记 `exact`、`ambiguous`、`unmatched`，可配对项有 `matchedId`。旧侧 `modified` / `deleted` 标红，新增信息挂在 `addedAfterNotes`。每版提供 `collapsedComplexSyntax`，图级提供 `ambiguousCount` 和比较端点、标签、条件后的 `hasEdgeChanges`。
+6. **影响传播**。`_candidate_callers` 在各版调用图上独立反向 BFS。变更根入队，`visited` 起初为空，按起点和调用者去重，排除自环与路径内循环。因此另一个有变更的调用者仍能以 `alsoChanged=true` 出现。`_impact_radius` 按身份合并，短路径优先，等距优先 head。影响项及其锚点均有 `revision`，禁止用两版边串出路径。最大深度 **3**、最多 **25** 个受影响符号，实际超限才返回 `diagnostics.truncated=true`、`truncationReason` 与顶层 `status="partial"`。
+7. **独立测试证据**。`result["existingTests"]` 按 `changed_test` 或 `static_call` 记录定义路径、行、版本，`status="not_run"`。建议测试来自解释区，不会替换静态线索。动态转发如 `TinyDB.__getattr__` 无法可靠解析，详见[案例 B](sample-validation.md)。
 
-建议首版先打通一种语言；若有余量，再接入第二种语言验证接口。混合仓库可展示各已支持语言的分析结果，但跨语言调用关系需要单独处理，暂不承诺自动推导。
+## 拓扑与渲染
 
-## 图谱模型起点
+[topology_builder.py](../backend/app/topology_builder.py) 聚合 L1 模块、L2 子模块和 L3 核心文件，每个子模块选至多 12 个核心文件。保留兼容聚合边，并在 `semanticEdges` 按 `kind` 区分 `import`、`call`、`build`、`foreignKey`，用 `anchors` 打开源码。数据模型按主键优先返回至多 20 个字段、总数和已知 `onDelete`。卡片预览前 4 个字段，抽屉列出全部返回字段及入向、出向约束。
 
-建议先评估以下实体与关系，按首批语言的实际解析能力收敛：
+早期草案的 Cytoscape.js 已替换为 **Dagre + SVG**。只引入布局能力可减轻图形依赖的包体负担。`TopologyCanvas` 和 `FlowDiffCanvas` 由 Vue 响应式渲染 SVG 文本、角标、虚线、旁注与可聚焦元素，直接沿用页面样式和键盘事件，避免维护 Canvas 坐标命中检测与另一套样式。两个组件使用相同的缩放交互思路，流程双图共享缩放并用 `matchedId` 联动高亮。详见 [ADR-0001](adr/0001-mvp-technology.md)。
 
-- 实体：仓库、版本、文件、模块、类、函数或方法、测试。
-- 关系：包含、导入、调用、引用、继承、实现、测试关联。
-- 实体属性：仓库标识、提交 SHA、实体类别、语言、限定名称、路径、源码范围及提取来源。
-- 关系属性：起点、终点、关系类型、所属版本、提取方式、证据位置与解析状态。
+## 权限、并发与不可变报告
 
-快照内实体 ID 必须唯一。跨版本实体匹配应独立记录，不能假设名称与行号始终稳定。测试关联应注明来自静态引用、覆盖数据还是人工标注；首版未支持的来源不应伪造。
+- `current_user` 读取会话，管理员重置密码时删除该用户全部 `LoginSession`。`admin`、`user`、`developer`、`reviewer` 和项目所有者、`maintainer`、`collaborator`、`viewer` 两层共同决定权限。`owner_id` 对应维护权限。`developer` 禁审，`reviewer` 禁研发与项目管理，`viewer` 不得写入共享项目数据。细则见[权限表](requirements.md)。
+- 写请求检查 `X-Requested-With: ImpactTrace` 及存在的 Origin，server 模式 Host 必须匹配公开地址。Git 的 `show`、`diff-tree`、`diff` 均带 `--no-ext-diff --no-textconv`。`create_commit` 覆盖 `core.hooksPath` 禁用本地钩子。写操作按规范化仓库路径获取进程内 `RLock`，不提供跨进程互斥。
+- `GET /api/projects/{project_id}/analyses/{task_id}` 读取已存任务与审核，永不请求模型。`POST /explain` 先查审核，再用数据库条件更新原子检查仍无审核，任一检查失败返回 409。`POST /retry` 重用原始输入引用并重新解析，生成带 `parent_task_id` 的新任务，旧审核不迁移。
+- `POST /reviews` 追加 `review_records`。`passed`、`failed`、`blocked`、`not_run` 都要求非空 `test_notes`，空白返回 422。页面和导出标注「手动记录，平台未执行」。检查结果随项目已导入的同版报告更新，和冻结的分析内容分开。
 
-## 影响传播约定
+## 模型、问答与导出
 
-- 若 A 调用 B，则 B 变更时沿调用边的反向寻找 A；不同关系分别定义传播规则。
-- 删除实体使用基准版本的关系；新增实体使用目标版本的关系；修改实体结合两侧关系和匹配信息分析。
-- 对循环依赖使用访问集合；对遍历深度、候选数量和证据大小设置可配置边界，并在报告中展示截断。
-- 静态依赖支持“可能受影响”的判断。动态分派、反射、运行时配置等缺口应明确报告。
-- 初期排序可依据传播距离、关系类型及证据完整性；具体权重需通过实验确定，不将未经校准的分数称为发生概率。
+[llm_service.py](../backend/app/llm_service.py) 支持 OpenAI 兼容协议（含 DeepSeek）、Anthropic、Gemini，使用 API Key 和可自定义的 Base URL。`call_llm` 默认 HTTP 超时 65 s。服务器仅管理员可配置，本机另允许 `user`、`developer`。成功解读的 `metadata` 记录 `promptVersion`、`latencyMs`、`usage`、`droppedAnchorsCount`。`sanitize_anchors` 静默过滤非法路径与行号，有文件行数时剔除越界起行、裁剪越界终行，每组最多 6 条。基于已存报告原地解读只掌握路径，没有完整文件行数。
 
-## LLM 的输入输出边界
+变更解读调用或格式异常时保留静态结果，落库 `llm_status="failed"`、`status="partial"`。创建时未配置密钥可返回 `not_configured`，未请求为 `not_requested`。问答按项目与用户查会话，将所选版本解析后，仅取同一提交或未绑定版本的最近 6 条历史消息。
 
-输入包括变更摘要、相关源码片段、影响路径和证据标识。输出包含影响解释、测试建议、证据引用以及需人工复核的推测。
-
-结构说明使用单版本图谱和相关源码作为依据。修改报告可同时引用用户任务与真实操作记录；仅有前后提交时，只能解释实际改动与潜在影响，无法还原 AI 未记录的执行过程或内部思考。
-
-代码与注释作为待分析数据处理，其中的指令不用于改变系统行为。报告生成前校验证据标识是否存在、是否属于本次任务，以及源码定位是否对应正确提交。引用合法不代表解释必然正确，解释质量仍需人工抽样评估。
-
-模型不可用或证据超出上下文预算时，保留基础结果，说明缺失或截断的范围。
-
-## 待解决的架构问题
-
-2026-11-06 的产品调整增加了函数流程与两版图形差异，具体体验见[产品设计](product-design.md)。实现时在现有图谱上区分以下数据，避免把调用图当作控制流：
-
-- 控制流节点/边：绑定函数、快照、源码范围、语句种类、分支条件和未展开原因。
-- 两版映射：分别保存实体、流程节点和边的对应关系、变化种类与不确定性；布局锚点属于视图数据，不能用坐标当业务标识。
-- 比较记录：保存比较模式、base tip/head 与可选 merge-base；旧图、diff 和证据统一使用实际基准 SHA。
-- 架构视图：复用实体、关系和证据，声明模块/调用/流程等类型、范围、层级与折叠内容。
-- 活动层级：场景、父子活动、责任模块、关联实体和证据、条件与前后关系；Agent 归纳来源与静态提取分开，父级“含改动”由子级变更汇总。
-- 数据模型：表/集合、字段、约束、关系与提取来源；关系型和文档型分别表达，不根据显示名称推断外键。
-- 检查报告：绑定仓库、SHA、来源、采集时间、范围和格式；缺失或版本不匹配时不参与指标计算。
-
-先在现有后端内建立这些记录和服务，不为每种图拆出独立服务。模型辅助说明和图形布局均不能改变静态证据。
-
-1. 如何按首选语言完成符号解析与调用目标识别？
-2. 如何在选定的 SQLite 存储中实现快照隔离、任务恢复及报告查询，并验证规模上限？
-3. 哪些实体匹配与关系传播规则能在首版可靠实现？
-4. 是否需要增量构图，如何防止跨版本数据污染？
-5. 如何实现已确认的 Web 界面、登录与双角色权限，部署到什么环境？
-6. 在仅发送公开开源样例相关片段的边界内，使用哪个云端模型，如何限制成本并处理失败？
+[coverage_service.py](../backend/app/coverage_service.py) 接受 Cobertura、JaCoCo、coverage.py、Vitest/Istanbul 和自定义 JSON，拒绝含 `<!DOCTYPE` 或 `<!ENTITY` 的 XML。`GET /checks` 匹配目标提交并计算 0..100 百分数，缺失时保留空值，五态见[产品设计](product-design.md)。[export_service.py](../backend/app/export_service.py) 为 `GET /export?format=markdown|json` 汇总已存报告、当前检查与审核，零模型调用。`schemaVersion="impact-trace-export-v1"`，删除 `repository_path`，遮蔽绝对路径和常见凭据。

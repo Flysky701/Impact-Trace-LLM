@@ -1,104 +1,72 @@
 # Impact-Trace-LLM
 
-**基于 LLM 与代码知识图谱的软件变更影响平台**
+**基于 LLM 与代码知识图谱的软件变更影响平台**。开发者用 Git 版本发起分析，审核者沿控制流和反向调用链回到源码，核对已有测试、覆盖率和人工结论。未配置模型时也能浏览、分析、审核和导出。
 
-项目源于课程作业，关注阅读项目时难以理解整体架构、难以判断 AI 修改代码的影响这两个问题。目标是结合代码知识图谱与大语言模型，帮助使用者理解项目结构、回顾 AI 修改过程，并获得有源码依据的变更解释。
+[验收证据总表](docs/verification-evidence.md) · [课程演示脚本](docs/demo-scenario.md) · [本机开发](docs/local-development.md) · [服务器部署](docs/server-deployment.md) · [MIT 许可证](LICENSE)
 
-计划由 1 人在一个月以内完成可演示、功能基本可用的 Web 原型，具体工期可浮动。首版范围已确定为“项目结构浏览 → 记录修改任务 → 对比修改前后 → 解释潜在影响 → 审核与测试记录”。采用开发者和审核者／测试负责人两个角色，按 10 个核心功能组织，前后端自有业务源码行覆盖率分别须达到 ≥75%。首版分析 Python，以具有完整 Git 历史的 TinyDB 为主样例；多语言作为扩展方向。
+## 快速开始
 
-ImpactTrace 部署在服务器上，开发者和审核者通过浏览器访问同一个工作台。服务器连接公司 Git 仓库，保存 Pull Request、架构影响和审核记录。系统管理员分配工作副本、开发者和审核者，并管理全站 AI。
+在 Windows PowerShell 中准备 Python 3.13、Node 22 和 Git。从仓库根目录运行。
 
-## Docker 部署
-
-在项目根目录的 `.env` 中设置团队实际访问的地址，例如 `IMPACT_PUBLIC_URL=http://review.intra.example:8765`。在服务器上运行：
-
-```sh
-docker compose up -d --build
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r backend/requirements.lock -r backend/requirements-analysis.txt
+Push-Location frontend
+npm.cmd ci
+npm.cmd run build
+Pop-Location
+.\scripts\start-local.ps1
 ```
 
-第一次部署需要创建账号、接入仓库。开发人员之后可以照常向公司 Git 推送分支，在工作台同步后发起审阅。[服务器部署与首次使用](docs/server-deployment.md)
+访问 <http://127.0.0.1:8765>。演示账号 `admin`、`developer`、`reviewer` 的初始凭据见本机 `data/local/demo-credentials.txt`。脚本固定 `IMPACT_MODE=local`，保留 `data/local` 并复用已有 `.env` 的配置。按[本机说明](docs/local-development.md)接入完整历史的 TinyDB。
 
-2026-11-06 产品方向调整为 **Git 代码审阅工作台**：以修改前后流程对照、旧图改动标红、分层架构图和源码依据为核心；测试与覆盖率作为审阅证据，问答作为上下文辅助。保留首版 10 项功能，按有限 Python 范围先打通真实流程。详见[产品设计 v0.3](docs/product-design.md)、[功能优先级](docs/roadmap.md)与[源码现状](docs/project-status.md)。
+团队部署使用 `docker compose up -d --build`。**跨机访问必须设置 `IMPACT_PUBLIC_URL`**，例如在 `.env` 指定 `IMPACT_PUBLIC_URL=http://review.intra.example:8765` 并替换为实际浏览器地址，否则 Host 校验返回 400。服务器不生成演示账号。[管理员初始化、仓库分配与卷恢复](docs/server-deployment.md)
 
-## 当前可运行版本
+## 从项目到审阅报告
 
-开发者在「提交代码」中新建功能分支、暂存文件并提交，然后点击「发起 Pull Request」并确认合入目标。项目指定的审核者登录后，在「Pull Requests」打开请求，查看文件差异和架构影响，点击「在整体架构中查看」定位相关模块，再提交审阅结论。PR 固定两个版本，审核结果保存在本机。模型设置和管理员初始化见[本机使用说明](docs/local-development.md#设置全站-ai-模型)。
+1. 在「架构拓扑」查看项目概览，沿模块、子模块、核心文件和数据模型下钻，点击带锚点的语义边打开「代码仓库」。支持固定 SHA 源码高亮与 Markdown、HTML、PDF 预览。
+2. 在「提交与分支」查看 Git 工作区和历史，创建分支、暂存、取消暂存或提交。在「合并请求」新建站内 PR、双提交比较或 AI 修改记录。双提交模式也可预审 `HEAD → WORKTREE`。站内 PR 可在服务器同步 origin 分支。
+3. 从「影响与总览」定位调用者，切换「前后流程图 Diff」的双图对照、旧图标红和原始旧图。结合「检查与覆盖率」与「文件差异」回查代码。右侧「问答与批注」按会话和快照限定历史上下文。
+4. 审核者在「审核与测试」追加意见和必填测试说明。界面和导出标注「手动记录，平台未执行」。已有审核后禁止原地 AI 解读，重试创建关联任务。重开历史或导出脱敏 Markdown / JSON 不调用模型。
 
-新增 **LimingjieDesktop 离线图谱 Demo**：从本机 Git 和工作区自动提取 Kotlin 模块依赖、函数活动、变更标记与 Room 数据库图，并提供源码定位和改进线索。场景层为有证据的人工分组，调用目标仍是静态候选；没有接入 DeepSeek 或执行目标项目。运行方式见[离线代码图谱 Demo](docs/local-development.md#离线代码图谱-demo)。产物保存在被 Git 忽略的 `reports/generated/`，不与公开源码一起提交。
+**示例**。TinyDB 的 `Table.update` 和 `Table.upsert` 都有修改。后者仍会出现在前者的影响范围内，标记「自身也有改动」。[固定案例 B](docs/sample-validation.md)列出源码位置、三张函数图、25 条未执行的测试线索及未解析的动态转发。
 
-独立的[仓库审阅原型 v0.4](docs/prototype/review.html)展示“代码 / 架构 / 比较 / 检查 / 审阅记录”，包含前后流程、旧图标红、真实 diff，以及新增的“活动图”：从整体场景展开模块活动，再定位函数与代码。架构页提供模块依赖、调用关系与 TinyDB 逻辑数据模型。使用固定提交，活动与流程为人工整理，问答为人工示例，覆盖率未导入，审核刷新重置；不代表正式后端已具备自动生成能力。
+## 实现与验收
 
-[旧版原型 v0.2](docs/prototype/index.html)保留用于查看早期“项目概览 → 新建分析 → 报告 → 审核 → 历史”的页面安排。两版均不连接模型。
+后端采用 Python 3.13、FastAPI、SQLAlchemy 2.x 和 SQLite，14 张业务表、61 个 API 路由。前端采用 Vue 3、TypeScript、Vite 和 Dagre + SVG。静态引擎支持 Python AST 与 Kotlin Tree-sitter。可选模型通过 API Key 接入 OpenAI 兼容服务（含 DeepSeek）、Anthropic 或 Gemini，支持自定义 Base URL。
 
-2026-10-04 更新至产品原型 v0.2：以整体代码关系图为主要视图，在图中标注改动及影响候选；配合结构树和影响清单查看完整范围。关系数据来自 TinyDB 固定快照的静态提取，仍不是正式分析引擎。
+| 平台实测基线 | 单测通过 | 行覆盖率 | 分支覆盖率 |
+| --- | ---: | ---: | ---: |
+| 后端 | 211 | 94.75% | 87.54% |
+| 前端 | 101（8 个测试文件） | 91.27% | 82.05% |
 
-- 服务器模式由管理员分配项目，开发者与审核者登录即可看到分配给自己的仓库。
-- 从服务器上的工作副本浏览提交和固定版本源码。开发者可从已配置的 `origin` 同步分支。
-- 已以 TinyDB 完成浏览器中的开发者接入、源码读取、审核者查看及手机窄屏检查。
-- 2026-10-02 的测试记录：后端 15 项、前端 17 项、浏览器流程 1 项通过；当时已实现代码的行覆盖率后端 99.06%、前端 99.02%。这些指标不代表尚未实现的分析模块，本次现状整理未重新运行测试。
+[CI](.github/workflows/ci.yml) 使用 [check_coverage.py](scripts/check_coverage.py) 分别校验两端行覆盖率 ≥75%，同时报告分支覆盖率。端到端自包含浏览器验收（`npm run test:e2e`）与统计分母见[测试方案](docs/testing-plan.md)。
 
-Windows 本机开发与演示可运行 `./scripts/start-local.ps1`，访问 <http://127.0.0.1:8765>。演示账号见[本机启动与开发](docs/local-development.md)。
+工作台不自动运行目标仓库测试，按提交导入外部覆盖率。E3 误报与遗漏反馈、E4 历史报告并排比较、FR-23 多场景自动活动图、TypeScript / JavaScript 解析、外部 GitHub/GitLab PR 同步及 Webhook 未纳入。静态分析无法精确还原反射和元编程转发，报告保留未解析调用。
 
-GitHub 公开仓库：[Flysky701/Impact-Trace-LLM](https://github.com/Flysky701/Impact-Trace-LLM)。默认分支：`main`。
+## 目录定位
 
-## 预期使用流程
-
-1. 接入代码仓库，浏览模块、文件和主要依赖，查看附源码依据的结构说明。
-2. 记录一次 AI 修改任务的用户要求与修改前后提交；已有对话或操作记录可人工附加。
-3. 解析差异，定位变更实体，生成潜在影响集合和传播路径。
-4. 由 LLM 基于代码片段与关系证据解释实际改动、可能影响和需复核的问题。
-5. 在报告中查看任务要求、实际改动、源码定位及建议检查项。
-6. 审核者确认风险、添加意见、手动记录测试结果；两类角色均可查看历史分析和审核记录。
-
-## 项目文档
-
-| 文档 | 内容 |
+| 目录 | 用途 |
 | --- | --- |
-| [项目现状](docs/project-status.md) | 按正式实现、实验、原型区分 F1～F10 的完成情况与缺口 |
-| [项目定位](docs/project-brief.md) | 背景、目标、范围与待澄清问题 |
-| [本机启动与开发](docs/local-development.md) | 依赖安装、账号初始化、启动和测试命令 |
-| [首版实施方案](docs/implementation-plan.md) | 技术栈、页面流程、模块与单人实施顺序 |
-| [样例验证](docs/sample-validation.md) | TinyDB 固定提交、真实历史案例及实验结果 |
-| [测试方案](docs/testing-plan.md) | 前后端覆盖率口径、关键测试与演示验收 |
-| [需求规格 v0.2](docs/requirements.md) | 核心范围、流程图差异、分层架构、指标与问答边界 |
-| [产品设计 v0.3](docs/product-design.md) | Git 仓库式页面、前后流程对照、视觉层级与实施边界 |
-| [仓库审阅原型](docs/prototype/review.html) | 独立的固定案例演示；不代表自动分析或模型功能已实现 |
-| [架构图设计参考](docs/diagram-research.md) | GitHub skills、LikeC4、DeepWiki 等来源与采用方式 |
-| [课程演示脚本](docs/demo-scenario.md) | 8～10 分钟主线、真实 AI 补充案例与验证材料清单 |
-| [概念架构](docs/architecture.md) | 逻辑模块、数据流与图谱建模草案 |
-| [技术选型计划](docs/technology-evaluation.md) | 评估维度、验证实验与决策方式 |
-| [阶段计划](docs/roadmap.md) | 首版里程碑、功能扩展优先级、启动条件与验收结果 |
-| [架构决策记录](docs/adr/README.md) | 保存后续技术决策及理由 |
-| [协作说明](CONTRIBUTING.md) | 本地起步和提交约定 |
+| `frontend/src/` | 正式工作台前端源码，视图状态和组件入口在 [App.vue](frontend/src/App.vue)。 |
+| `backend/app/` | [FastAPI 入口](backend/app/main.py)、Git、双语言分析、模型、覆盖率、导出和持久化。 |
+| `docs/prototype/` | 早期静态设计原型 [v0.2](docs/prototype/index.html) 与 [v0.4](docs/prototype/review.html)，仅保留设计演进记录。 |
+| `frontend/demo/` | 早期 [Kotlin 离线实验查看器](frontend/demo/index.html)，对应 [analysis/profiles/limingjie.json](analysis/profiles/limingjie.json)，仅保留实验记录。 |
 
-## 当前进度
+## 源码交付与许可
 
-- [x] 建立项目文档与基础文件配置。
-- [x] 初始化本地 Git 仓库并建立 GitHub 公开仓库。
-- [x] 明确课程项目定位、主要使用诉求和一个月以内的交付约束。
-- [x] 确认课程功能、角色与测试覆盖要求，以及双角色和基础结构浏览、AI 修改记录的首版范围。
-- [x] 确定 TinyDB 主样例和 Python 首批语言，核对完整历史与两个修复案例。
-- [x] 形成技术实施基线、前后端覆盖率方案和单人阶段计划。
-- [x] 建立前后端应用骨架、锁定依赖并完成登录、项目权限、Git 历史与源码界面。
-- [x] 完成当前模块的自动化测试、覆盖率和真实浏览器流程验证。
-- [ ] 确认模型实际接入、可用模型与资源预算。
-- [ ] 评审并确定首版需求。
-- [x] 形成需求规格 v0.1、可点击产品原型和课程演示脚本，供体验评审。
-- [x] 完成 AST 与基础图查询实验；详细结果和边界已记录。
-- [ ] 完成正式符号解析、影响图及真实 LLM 接入验证。
-- [ ] 实现从代码变更到影响报告的完整流程。
-
-课程约束与首版范围已确认，技术方案已作为实施基线记录；具体依赖版本和标注为待验证的能力仍需实验，不能视为已实现。
-
-## 本地开始
-
-先按[本机启动与开发](docs/local-development.md)安装锁定依赖并启动。样例检查脚本使用 Python 3.13 与 Git，复现步骤见样例验证文档。下一项开发从正式解析与快照保存开始，随后打通 TinyDB 案例 B 的两个版本差异及影响路径，见[阶段计划](docs/roadmap.md)。
-
-在其他目录或机器获取项目：
+**源码交付必须使用 `git archive`**，从已复核且包含最新文档的提交生成干净归档。不要直接压缩工作目录。`HEAD` 不包含未提交的修改和新文件，归档前先确认所选提交包含 `docs/verification-evidence.md` 与 `LICENSE`。
 
 ```sh
-git clone https://github.com/Flysky701/Impact-Trace-LLM.git
-cd Impact-Trace-LLM
+git archive --format=zip --prefix=Impact-Trace-LLM/ --output=../Impact-Trace-LLM.zip HEAD
 ```
 
-许可证尚未确定；公开发布或分发前应补充相应授权说明。
+严禁打包 `data/local/`（含 SQLite 数据库、演示凭据及可能保存的模型 API Key）、`.env`、`tmp/`、`reports/generated/`、`.venv/`、`frontend/node_modules/`。归档只读取 Git 跟踪内容，交付前仍须确认这些路径未被跟踪。
+
+本项目采用 [MIT LICENSE](LICENSE)，Copyright (c) 2026 Impact-Trace-LLM。分发时保留版权和许可文本。
+
+## 文档索引
+
+- **范围与进度**　[项目定位](docs/project-brief.md) · [项目现状](docs/project-status.md) · [需求规格](docs/requirements.md) · [路线图](docs/roadmap.md)
+- **工作台设计**　[产品设计](docs/product-design.md) · [图形设计依据](docs/diagram-research.md) · [架构说明](docs/architecture.md)
+- **开发与决策**　[实施方案](docs/implementation-plan.md) · [技术选型](docs/technology-evaluation.md) · [ADR](docs/adr/README.md) · [协作说明](CONTRIBUTING.md)

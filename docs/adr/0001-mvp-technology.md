@@ -1,42 +1,32 @@
-# ADR-0001：单人课程原型的技术基线
+# ADR-0001 · Git 审阅工作台技术基线
 
-- 状态：已接受为实施基线；框架依赖已锁定、仓库浏览集成已验证，模型连接与正式影响分析待实现。
-- 日期：2026-10-02。
-- 决策参与者：项目发起者授权推进，助手依据约束与小样例验证形成方案。
+**已接受，按 Option B 终版实现更新。** 原始决策日期为 2026-10-02。本记录保留早期候选与最终取舍。
 
 ## 背景与约束
 
-1 人、一个月以内、本机 Web 演示、双角色、10 个用户功能及覆盖率 ≥75%。用户无技术偏好，希望样例较小且 Git 历史足够长。模型候选为 DeepSeek 或 OpenAI OAuth。
+单人课程项目要求一个月以内完成 Web 演示，覆盖开发与审核两类职责、10 个核心用户功能，前后端行覆盖率分别 ≥75%。主要问题是如何把一次提交的文件差异、函数控制流、可能受影响的调用者和审核记录放在同一组可复查版本上。
 
-## 候选与决定
+## 决定
 
-| 方向 | 决定 | 取舍 |
-| --- | --- | --- |
-| 首批语言 | Python | 标准库 AST 可用于快速验证；动态语言解析缺口须明确 |
-| 解析 | ast + 有限符号解析 | Tree-sitter 和 SCIP 保留为后续多语言/语义索引方案；它们的接入与符号能力需分别验证 |
-| 后端 | Python 3.13 + FastAPI | 与解析代码共用语言，已有本机环境；Django 的管理后台不是当前重点 |
-| 存储 | SQLite + SQLAlchemy 2.x | 节点/边按版本存表，Python 做有限遍历；Neo4j、PostgreSQL 留作并发与规模增长后的候选 |
-| 前端 | Vue 3 + TypeScript + Vite + Cytoscape.js | 单应用内完成关系图和报告，组件化测试；不增加独立可视化服务 |
-| 样例 | TinyDB 固定历史 | 多模块、744 个可达提交、19 个 Python 源码/测试文件；动态转发作为已知限制 |
-| 测试 | 后端 pytest、前端 Vitest，少量浏览器流程 | 前后端自有业务源码的行覆盖率分别达到 75%，同时报告分支指标 |
+| 范围 | 采用方案及原因 |
+| --- | --- |
+| 应用与版本 | Python 3.13、FastAPI、Git CLI。直接比较固定 SHA，站内 PR 比较 merge-base 到 head，另存目标尖端。 |
+| 解析 | Python AST 与 Kotlin Tree-sitter 正式接入。保留版本、路径、行范围与解析缺口，不执行目标仓库测试。 |
+| 影响传播 | base、head 各自做反向 BFS，按最短距离合并。保留 `alsoChanged`，深度 3、最多 25 项，实际截断时说明原因。 |
+| 持久化 | SQLAlchemy 2.x 与 SQLite 管理 14 张业务表。弃用早期节点、边分表设想，`repo_topologies` 缓存拓扑 JSON，`analysis_tasks` 保存分析 JSON 与元数据。 |
+| 模型 | API Key 配合 OpenAI 兼容协议（含 DeepSeek）、Anthropic、Gemini 及自定义 Base URL。变更解读可选，生成失败保留静态证据。 |
+| 交付 | Vue 3、TypeScript、Vite 构建前端。Node 22 构建阶段与 Python 3.13 运行阶段分离。pytest 与 Vitest 分别统计整端业务源码。 |
 
-已生成后端 `requirements.lock` 与前端 `package-lock.json`，并完成仓库浏览、权限、源码读取的前后端及浏览器验证。当前本机 Python 3.13.15、Node 24.21.0、Git 2.55.0.windows.5 已检查。Cytoscape.js 与模型适配器尚未接入，不将基础应用验证视为全部组件验证。
+### 图形方案的演进
 
-## 验证依据
+早期草案的 Cytoscape.js 已替换为 **Dagre + SVG**。后端已经确定边语义、节点类型、版本和匹配。前端只需让 Dagre 布局，再由 Vue 响应式渲染 SVG 文本、角标、虚线及旁注。这有助于减轻图形依赖包体，并让焦点、键盘和点击复用页面 DOM 与样式，避免额外的 Canvas 命中检测和样式割裂。
 
-[样例验证](../sample-validation.md)记录完整 SHA、源码行数和语法实验。19 个文件解析成功，SQLite 存储语法候选后可查出直接与多跳反向路径。尚未验证真实前后端请求、完整符号解析、所有历史案例和模型效果。
+[TopologyCanvas](../../frontend/src/components/TopologyCanvas.vue) 与 [FlowDiffCanvas](../../frontend/src/components/FlowDiffCanvas.vue) 采用一致的缩放交互，流程双图共享缩放，按 `matchedId` 联动高亮。组件各自持有视图状态。该决定依据交互需求和现有实现，未量化与早期候选的包体差值。
 
-官方资料核对日期为 2026-10-02：
+## 验证依据与后果
 
-- [Python AST](https://docs.python.org/3.13/library/ast.html)：提供语法树及源码位置；调用语义仍需应用实现。
-- [FastAPI 测试](https://fastapi.tiangolo.com/tutorial/testing/)：支持基于 TestClient 的 pytest 测试。
-- [SQLite 适用场景](https://www.sqlite.org/whentouse.html)：本地应用存储适合本原型；并发写入与网络数据库需求需另评估。
-- [SQLAlchemy](https://www.sqlalchemy.org/)：作为数据库访问层，避免接口直接依赖零散 SQL。
-- [Vue 起步](https://vuejs.org/guide/quick-start.html)、[Cytoscape.js](https://github.com/cytoscape/cytoscape.js)：用于组件界面与交互关系图。
-- [测试方案](../testing-plan.md)列出覆盖率工具资料；[技术选型计划](../technology-evaluation.md)保留模型授权依据。
+- [固定样例](../sample-validation.md)展示直接调用、作用域误报修复和动态分派缺口。[引擎测试](../../backend/tests/test_analysis_engine.py)覆盖循环、跨版本隔离及语法折叠。
+- [图形测试](../../frontend/tests/FlowDiffCanvas.test.ts)检查八类角标、方向、缩放、键盘与新增旁注。[接口测试](../../backend/tests/test_option_b_apis.py)检查旧库补列、权限、审核冻结及关联重试。
+- SQLite 适合当前单服务部署。Git 写锁仅在进程内按路径隔离。固定拓扑缓存不能替代增量分析，SVG 的大图成本通过分层控制。
 
-## 后果与复评条件
-
-图谱是带类型、版本与来源的代码关系数据，不要求必须部署图数据库。首版解析范围有限，所有报告必须包含未解析关系和潜在影响措辞。框架版本兼容性、OAuth 资格与用量不能从静态实验推断。
-
-出现第二语言硬性要求、大仓库遍历瓶颈、多人并发写入、远程部署或现有模型认证无法使用时，新增 ADR 重新评估。完整设计见[实施方案](../implementation-plan.md)。
+当实际负载要求多进程写入、大仓库出现明确瓶颈或需要编译器级语义时，记录复现实验并另立 ADR。更多比较见[技术选型](../technology-evaluation.md)。

@@ -1,30 +1,31 @@
-# 架构图与代码审阅设计参考
+# 图形设计依据与实现核对
 
-调研日期：2026-11-06。用途：从公开 GitHub skills 和代码理解项目中提取适合 ImpactTrace 的设计方法。未安装或执行外部 skill；以下是参考方法，不是引入这些项目为运行依赖。
+本页保留早期调研来源，并对照正式组件说明采用了哪些做法。参考资料不属于运行依赖。工作台的验收依据是[拓扑组件](../frontend/src/components/TopologyCanvas.vue)、[流程图组件](../frontend/src/components/FlowDiffCanvas.vue)与[固定案例](sample-validation.md)。
 
-## 参考与采用方式
+## 方法来源
 
-| 来源 | 值得采用的做法 | 在本项目中的应用 |
+| 设计参考 | 在工作台中的取舍 |
+| --- | --- |
+| [C4 Codebase Architecture](https://github.com/lmammino/c4-codebase-architecture-skill/blob/main/skills/c4-codebase-architecture/SKILL.md) | 先从代码证据确定抽象层。展示模块、子模块、核心文件，不把目录依赖解释为服务部署。 |
+| [Diagramming](https://github.com/arjunprabhulal/agent-skills/blob/main/skills/docs/diagramming/SKILL.md) | 按问题选图。拓扑解释依赖，函数图解释控制流，影响路径表达反向传播。 |
+| [LikeC4 DSL](https://github.com/likec4/likec4/blob/main/skills/likec4-dsl/SKILL.md) | 结构数据与视图分离。后端保存语义和锚点，前端按选中的范围计算布局。 |
+| [DeepWiki-Open](https://github.com/AsyncFuncAI/deepwiki-open/blob/main/README.md) | 把问题、版本和代码依据放在同一项目上下文，使用抽屉保留审阅位置。 |
+
+## 一张图能回答什么
+
+| 读者问题 | 图与证据 | 解释边界 |
 | --- | --- | --- |
-| [C4 Codebase Architecture skill](https://github.com/lmammino/c4-codebase-architecture-skill/blob/main/skills/c4-codebase-architecture/SKILL.md) | 先核对入口、部署、路由等证据；分清观察事实和推断；不强迫库项目套完整服务架构 | 模块、组件、服务分层；TinyDB 先画模块依赖，不虚构服务拓扑；缺证据的职责标为推断 |
-| [Diagramming skill](https://github.com/arjunprabhulal/agent-skills/blob/main/skills/docs/diagramming/SKILL.md) | 按读者问题选图种；同图保持同一抽象层；控制节点数量；给箭头写语义；绑定版本 | 流程图和调用图分开；默认小范围，逐步展开；明确“调用方向”和“影响方向” |
-| [LikeC4 官方 DSL skill](https://github.com/likec4/likec4/blob/main/skills/likec4-dsl/SKILL.md) | 模型和视图分离，按元素范围生成视图，结构视图与动态视图区分 | 共用版本化实体与证据，生成不同阅读视图；保存布局锚点；不让 LLM 直接生成不可追溯的一整张图 |
-| [DeepWiki-Open](https://github.com/AsyncFuncAI/deepwiki-open/blob/main/README.md)及[API 说明](https://github.com/AsyncFuncAI/deepwiki-open/blob/main/api/README.md) | 仓库结构、图解、文档与检索式问答放在同一个代码理解环境中 | 借鉴仓库上下文和带代码依据的问答；主页面仍围绕一次变更审阅，暂不建设完整百科或多轮研究系统 |
+| 哪个模块依赖这里 | `TopologyCanvas` 展示 L1/L2/L3 和 `semanticEdges`，带锚点的边可打开源码。 | `import`、`call`、`build` 语义不同，调用候选不能证明实际运行顺序。 |
+| 数据表如何关联 | `foreignKey` 指向被引用实体，抽屉列出双向约束、可用的 `onDelete` 及最多 20 个字段。 | 卡片只预览前 4 个字段。没有声明依据时不补造关系。 |
+| 一次变更如何改变执行路径 | `FlowDiffCanvas` 展示两版 CFG，联动匹配节点，比较条件、方向、端点，提供旧图标红和原始旧图。 | 新增旁注不改变旧路径。`ambiguous` 需要人工核对，折叠语法回源查看。 |
+| 谁可能受到影响 | 从被修改的符号反查调用者，每条路径有版本和锚点。 | `Table.update → Table.upsert` 表示后者依赖前者。动态转发及跨版本拼接均不能作为确定边。 |
 
-这些资料说明各自的设计与能力，不证明其生成结果对本项目的样例准确。LikeC4 的模型变化表达也不等于已解决任意 Git 代码的自动语义差异。
+采用 Dagre + SVG 后，节点文字、角标、删除虚线和新增旁注由 Vue 管理，保留键盘定位与聚焦。颜色、线型、状态文字共同传达差异。交互测试见 [FlowDiffCanvas.test.ts](../frontend/tests/FlowDiffCanvas.test.ts) 和 [TopologyCanvasAndAdmin.test.ts](../frontend/tests/TopologyCanvasAndAdmin.test.ts)。
 
-## 具体取舍
+## 比较范围与图外证据
 
-1. 默认先看仓库和提交比较，再进入函数流程；项目总体架构可从单版本独立浏览。
-2. 左旧右新保持布局可对照；旧版改动标红，新版新增标绿，潜在影响使用独立标记。用户要求旧图标红，因此不照搬参考 skill 中默认不设颜色的规则；文字和线型同时表达语义。
-3. 箭头明确表示导入、调用、控制流或数据流，一张图的方向规则一致。调用关系不能直接当作实际执行顺序。
-4. 图默认约 5～9 个主要节点是可读性起点，不是算法上限；复杂内容分组展开，完整定义仍可检索。
-5. 自动提取的结构先保存为统一记录，显示层按阅读目标生成视图；人工摘要和模型推断不混入确定关系。
-6. 问答帮助解释选中代码；指标帮助决定检查重点。两者都不挤占前后流程对照的主视觉区域。
+[Git 比较语义参考](https://docs.github.com/en/pull-requests/reference/branches)对应本项目的[站内 PR 处理](../backend/app/git_service.py)。PR 从共同祖先比较到 head，双提交直接比较指定两端。两版图、文件差异和源码定位要使用同一组实际基准。
 
-## Git 与覆盖率依据
+[分支覆盖率参考](https://coverage.readthedocs.io/en/7.14.1/branch.html)说明为什么要单列行和分支。工作台另用目标版差异行与报告可执行行求交。图中存在路径不能证明该路径已经运行。
 
-- [GitHub 比较说明](https://docs.github.com/en/pull-requests/reference/branches)：PR 默认三点比较，比较 merge-base 与 head；直接比较两个提交采用两点语义。页面必须显示实际参与比较的 SHA。
-- [Coverage.py 分支覆盖率说明](https://coverage.readthedocs.io/en/7.14.1/branch.html)：执行过某行不代表该行的所有分支都被覆盖，行与分支指标分别呈现。变更行覆盖率还需要用 Git diff 映射目标版本的可执行行。
-
-设计产物见[产品设计 v0.3](product-design.md)和[仓库审阅原型](prototype/review.html)。首版不安装上述工具、不批量生成全部图种；待正式解析数据稳定后，再按交互和导出需要选择渲染方案。
+[早期 v0.4 原型](prototype/review.html)用人工整理的 TinyDB 场景探索活动分层。正式版本按入选变更函数生成 `flowGraph`，未交付 FR-23 的自动多场景归纳。详见[产品设计](product-design.md)和[技术决策](adr/0001-mvp-technology.md)。
