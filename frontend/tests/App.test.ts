@@ -14,7 +14,8 @@ const mockApi = vi.mocked(api)
 const owner: User = { id: 1, username: 'owner', role: 'user' }
 const viewer: User = { id: 2, username: 'reader', role: 'user' }
 const admin: User = { id: 3, username: 'admin', role: 'admin' }
-const second: User = { id: 4, username: 'collaborator', role: 'reviewer' }
+const second: User = { id: 4, username: 'second', role: 'reviewer' }
+const developer: User = { id: 5, username: 'developer', role: 'developer' }
 const project: Project = {
   id: 1, owner_id: owner.id, reviewer_id: null, created_at: 1,
   name: '样例仓库', repository_path: 'D:/example/repository', description: '接口和后台任务', member_count: 2,
@@ -97,19 +98,11 @@ async function handler(path: string, method = 'GET', payload?: unknown): Promise
     return actor
   }
   if (path === '/auth/login') {
-    if (body.password !== 'good-password') throw new ApiError(401, '登录失败')
-    return actor = owner
-  }
-  if (path === '/auth/logout') { actor = null; return undefined }
-  if (path === '/dev/accounts') {
-    if (mode === 'server') throw new ApiError(404, '接口不存在')
-    return [owner, viewer, admin, second]
-  }
-  if (path === '/dev/switch-user') {
-    const next = [owner, viewer, admin, second].find(person => person.id === body.user_id)
-    if (!next) throw new ApiError(404, '账号不存在')
+    const next = [owner, viewer, admin, second].find(person => person.username === body.username)
+    if (!next || body.password !== 'good-password') throw new ApiError(401, '登录失败')
     return actor = next
   }
+  if (path === '/auth/logout') { actor = null; return undefined }
   if (path === '/config') {
     if (actor?.role === 'reviewer') throw new ApiError(403, '研发用户专用')
     return { mode, repository_roots: mode === 'local' ? ['D:/example'] : [], can_create_projects: mode === 'local' }
@@ -208,6 +201,114 @@ function button(name: string, within = '') {
   expect(item, `找不到按钮 ${name}`).toBeDefined()
   return item!
 }
+
+async function relogin(account: User) {
+  await button('退出', '.sidebar-user-card').trigger('click')
+  await flushPromises()
+  const form = wrapper!.get('.auth-card')
+  await form.get('[name=username]').setValue(account.username)
+  await form.get('[name=password]').setValue('good-password')
+  await form.trigger('submit')
+  await flushPromises()
+  expect(wrapper!.get('.sidebar-user-card .user-name').text()).toBe(account.username)
+}
+
+it.each([
+  [owner, '普通用户'], [admin, '系统管理员'], [second, '审核者'], [developer, '开发者'],
+] as const)('当前账号 %o 的用户卡片仅显示一次用户名和对应角色 %s', async (account, label) => {
+  actor = account
+  const app = await render()
+  const sidebar = app.get('.workspace-sidebar')
+  const card = sidebar.get('.sidebar-footer .sidebar-user-card')
+  expect(card.get('.user-name').text()).toBe(account.username)
+  expect(card.get('.user-role').text()).toBe(label)
+  expect(sidebar.text().split(account.username)).toHaveLength(2)
+  expect(card.get('.nav-logout').text()).toBe('退出')
+  expect(card.get('.theme-toggle').text()).toBe('深色')
+  expect(app.find('[aria-label=快速切换账号]').exists()).toBe(false)
+  expect(mockApi.mock.calls.some(([path]) => path === '/dev/accounts' || path === '/dev/switch-user')).toBe(false)
+})
+
+it('桌面侧边栏忽略非法偏好，折叠和展开状态在重新挂载后保留', async () => {
+  const key = 'impacttrace-sidebar-collapsed'
+  localStorage.setItem(key, 'invalid')
+  const app = await render()
+  const repo = app.get('[aria-label=仓库列表] .repo-item')
+  expect(repo.attributes()).toMatchObject({ 'aria-pressed': 'true', title: project.name })
+  expect(repo.get('svg').attributes('data-icon')).toBe('repo')
+  await app.get('[aria-label=收起侧边栏]').trigger('click')
+  expect(app.find('.workspace-sidebar').exists()).toBe(false)
+  expect(localStorage.getItem(key)).toBe('true')
+  app.unmount()
+  const collapsed = await render()
+  expect(collapsed.find('.workspace-sidebar').exists()).toBe(false)
+  await collapsed.get('.workspace-topbar [aria-label=展开侧边栏]').trigger('click')
+  expect(collapsed.find('.workspace-sidebar').exists()).toBe(true)
+  expect(localStorage.getItem(key)).toBe('false')
+  collapsed.unmount()
+  const expanded = await render()
+  expect(expanded.find('.workspace-sidebar').exists()).toBe(true)
+  expect(expanded.find('[aria-label=展开侧边栏]').exists()).toBe(false)
+})
+
+it('无仓库且已记住折叠偏好时仍能从顶栏展开侧边栏并接入仓库', async () => {
+  projects = []
+  localStorage.setItem('impacttrace-sidebar-collapsed', '1')
+  const app = await render()
+  expect(app.get('.workspace-topbar h1').text()).toBe('工作台')
+  expect(app.find('.workspace-sidebar').exists()).toBe(false)
+  await app.get('[aria-label=展开侧边栏]').trigger('click')
+  await button('接入仓库').trigger('click')
+  expect(app.find('.form-panel').exists()).toBe(true)
+  await button('取消接入').trigger('click')
+  await app.get('[aria-label=收起侧边栏]').trigger('click')
+  expect(app.find('.workspace-topbar [aria-label=展开侧边栏]').exists()).toBe(true)
+})
+
+it('移动端侧边栏默认收起，遮罩、Escape、选择仓库、接入和打开弹窗均能关闭抽屉', async () => {
+  projects = [project, { ...project, id: 2, name: '另一仓库' }]
+  const app = await render()
+  const resize = async (width: number) => {
+    vi.stubGlobal('innerWidth', width)
+    window.dispatchEvent(new Event('resize'))
+    await app.vm.$nextTick()
+  }
+  const open = async () => {
+    expect(app.find('.workspace-sidebar, .sidebar-backdrop').exists()).toBe(false)
+    await app.get('[aria-label=展开侧边栏]').trigger('click')
+    expect(app.find('.workspace-sidebar').exists()).toBe(true)
+    expect(app.find('.sidebar-backdrop').exists()).toBe(true)
+  }
+  await resize(390)
+  await open()
+  await app.get('.sidebar-backdrop').trigger('click')
+  await open()
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+  await app.vm.$nextTick()
+  await open()
+  await button('另一仓库', '[aria-label=仓库列表]').trigger('click')
+  await flushPromises()
+  expect(app.get('.repo-name').text()).toBe('另一仓库')
+  await open()
+  await button('接入仓库').trigger('click')
+  expect(app.find('.form-panel').exists()).toBe(true)
+  await open()
+  await button('仓库成员').trigger('click')
+  await flushPromises()
+  expect(app.find('[role=dialog]').exists()).toBe(true)
+  await app.get('[aria-label=关闭成员与权限]').trigger('click')
+  await open()
+  await button('AI 模型 · 未配置').trigger('click')
+  await flushPromises()
+  expect(app.find('[aria-label="AI 设置"]').exists()).toBe(true)
+  await app.get('[aria-label=关闭模型设置]').trigger('click')
+  await open()
+  await app.get('[aria-label=收起侧边栏]').trigger('click')
+  expect(app.find('.workspace-sidebar, .sidebar-backdrop').exists()).toBe(false)
+  expect(localStorage.getItem('impacttrace-sidebar-collapsed')).toBeNull()
+  await resize(940)
+  expect(app.find('.workspace-sidebar').exists()).toBe(true)
+})
 
 it('从默认拓扑逐层下钻，并在数据模型和可筛选的业务流程之间切换', async () => {
   const app = await render()
@@ -324,7 +425,7 @@ it('按源码行定位、创建、解决、重新打开和删除批注，实时�
   await button('架构拓扑').trigger('click')
   await flushPromises()
   expect(app.get('[data-id=app]').text()).toContain('2 处批注')
-  await app.get('.nav-right button').trigger('click')
+  await app.get('.topbar-qa-btn').trigger('click')
   expect(app.get('.inspector-drawer').text()).toContain('全仓问答与批注')
   await button('标记已解决', '.drawer-note').trigger('click')
   await flushPromises()
@@ -358,7 +459,7 @@ it('全仓抽屉中的审阅批注可以定位已删除文件的旧版源码', a
   notes = [{ ...lineNote, task_id: detail.id }]
   analyses = [{ ...detail, result: { ...detail.result, fileChanges: [{ ...file, status: 'deleted' }] } }]
   const app = await render()
-  await app.get('.nav-right button').trigger('click')
+  await app.get('.topbar-qa-btn').trigger('click')
   await button('问题批注 (1)').trigger('click')
   await button(`${appPath}:L2`, '.drawer-note').trigger('click')
   await flushPromises()
@@ -367,25 +468,27 @@ it('全仓抽屉中的审阅批注可以定位已删除文件的旧版源码', a
   expect(app.get('.code-line-row.highlighted .gutter-ln').text()).toBe('2')
 })
 
-it('本地切换账号后刷新权限，同一仓库保留视图并限制仅浏览用户', async () => {
+it('退出后以仅浏览用户重新登录，工作台按新账号限制写入', async () => {
   const app = await render()
   await button('仓库成员').trigger('click')
   await flushPromises()
   expect(app.text()).toContain('仓库成员权限')
   expect(app.text()).not.toContain('全局用户管理')
   await app.get('[aria-label=关闭成员与权限]').trigger('click')
-  const select = app.get('select[aria-label=快速切换账号]')
   await button('提交与分支').trigger('click')
   await flushPromises()
   expect(app.text()).toContain('全部暂存')
-  await select.setValue(viewer.id)
-  await flushPromises()
-  expect(mockApi).toHaveBeenCalledWith('/dev/switch-user', 'POST', { user_id: viewer.id })
+  await relogin(viewer)
+  expect(mockApi).toHaveBeenCalledWith('/auth/logout', 'POST')
+  expect(mockApi).toHaveBeenCalledWith('/auth/login', 'POST', { username: viewer.username, password: 'good-password' })
+  expect(mockApi.mock.calls.filter(([path]) => path.startsWith('/dev/'))).toEqual([])
   expect(mockApi.mock.calls.filter(([path]) => path === '/ai/status')).toHaveLength(2)
+  await button('提交与分支').trigger('click')
+  await flushPromises()
   expect(app.get('.repo-tabs .active').text()).toBe('提交与分支')
   expect(app.find('.git-commit-box').exists()).toBe(false)
   expect(app.text()).not.toMatch(/全部暂存|新建功能分支|仓库成员|预览工作区拓扑影响/)
-  await app.get('.nav-right button').trigger('click')
+  await app.get('.topbar-qa-btn').trigger('click')
   await button('问题批注 (1)').trigger('click')
   expect(app.get('.inspector-drawer').text()).toContain('校验遗漏')
   expect(app.get('.inspector-drawer').text()).not.toMatch(/新建批注|标记已解决|删除/)
@@ -442,12 +545,14 @@ it('报告跳转源码后，浏览器后退恢复原报告详情，前进恢复�
   expect(button('返回合并请求').exists()).toBe(true)
 })
 
-it('切换至审核者后不再发起配置请求', async () => {
+it('退出后以审核者重新登录，不发起配置请求', async () => {
   const app = await render()
   expect(mockApi).toHaveBeenCalledWith('/config')
   mockApi.mockClear()
-  await app.get('[aria-label=快速切换账号]').setValue(second.id)
-  await flushPromises()
+  await relogin(second)
+  expect(app.get('.user-role').text()).toBe('审核者')
+  expect(app.find('button.ai-status-btn').exists()).toBe(false)
+  expect(app.get('span.ai-status-btn').text()).toBe('AI 模型 · 未配置')
   expect(mockApi).toHaveBeenCalledWith('/projects')
   expect(mockApi).not.toHaveBeenCalledWith('/config')
 })
@@ -601,11 +706,12 @@ it('切换来源时只提交当前来源，服务器克隆带所有者，重新�
   expect(app.get<HTMLInputElement>('[name=repositoryPath]').element.value).toBe('')
 })
 
-it('服务器管理员进入同一工作台，静默处理本地接口 404，并可接入服务器仓库', async () => {
+it('服务器管理员不请求开发接口，可接入服务器仓库', async () => {
   mode = 'server'; actor = admin
   window.history.replaceState(null, '', '/#/projects/1/pulls/12')
   const app = await render()
   expect(app.find('[aria-label=快速切换账号]').exists()).toBe(false)
+  expect(mockApi.mock.calls.filter(([path]) => path.startsWith('/dev/'))).toEqual([])
   expect(app.find('[role=alert]').exists()).toBe(false)
   expect(app.get('.repo-name').text()).toBe(project.name)
   expect(app.get('.pr-detail-heading h2').text()).toContain(detail.title)
@@ -632,21 +738,32 @@ it('服务器管理员进入同一工作台，静默处理本地接口 404，并
   expect(app.get('.repo-name').text()).toBe('新仓库')
 })
 
-it('登录失败可重试，登录后加载本地账号，退出回到登录页', async () => {
+it('加载和登录页无工作台导航，登录失败可关闭提示并重试，退出回到登录页', async () => {
   actor = null
-  const app = await render()
+  const app = wrapper = mount(App)
+  expect(app.get('[role=status]').text()).toBe('加载中…')
+  expect(app.find('.workspace-sidebar').exists()).toBe(false)
+  await flushPromises()
+  expect(app.find('.workspace-sidebar, .workspace-topbar').exists()).toBe(false)
+  expect(app.get('.auth-topbar .logo').text()).toContain('ImpactTrace')
+  expect(app.findAll('.auth-topbar button')).toHaveLength(1)
+  await app.get('.auth-topbar [aria-label=切换明暗主题]').trigger('click')
+  expect(document.documentElement.dataset.theme).toBe('dark')
+  expect(app.find('.auth-wrap .auth-card').exists()).toBe(true)
   await app.get('[name=username]').setValue('owner')
   await app.get('[name=password]').setValue('wrong-password')
   await app.get('form').trigger('submit')
   await flushPromises()
   expect(app.get('[role=alert]').text()).toContain('登录失败')
   await app.get('[aria-label=关闭提示]').trigger('click')
+  expect(app.find('[role=alert]').exists()).toBe(false)
   await app.get('[name=password]').setValue('good-password')
   await app.get('form').trigger('submit')
   await flushPromises()
-  expect(app.get('[aria-label=快速切换账号]').text()).toContain('reader')
+  expect(app.get('.sidebar-user-card .user-name').text()).toBe(owner.username)
   await button('退出').trigger('click')
   await flushPromises()
+  expect(app.find('.workspace-sidebar, .workspace-topbar').exists()).toBe(false)
   expect(app.text()).toContain('登录代码审阅工作台')
 })
 
@@ -654,7 +771,7 @@ it('首次进入加载历史，切换上下文、仓库视图和抽屉后保留�
   chatRoutes(1, 'chats/messages', 'POST', { question: '之前的问题', revision: init })
   const app = await render()
   expect(mockApi).toHaveBeenCalledWith('/projects/1/chats')
-  await app.get('.nav-right button').trigger('click')
+  await app.get('.topbar-qa-btn').trigger('click')
   expect(button('对话问答').attributes('aria-pressed')).toBe('true')
   expect(app.get('.chat-messages').text()).toContain('之前的问题')
   await app.get('textarea[name=drawerQuestion]').setValue('尚未发送的问题')
@@ -668,7 +785,7 @@ it('首次进入加载历史，切换上下文、仓库视图和抽屉后保留�
   await app.get('[aria-label=关闭详情抽屉]').trigger('click')
   await button('代码仓库').trigger('click')
   await flushPromises()
-  await app.get('.nav-right button').trigger('click')
+  await app.get('.topbar-qa-btn').trigger('click')
   expect(button('问题批注 (1)').attributes('aria-pressed')).toBe('true')
   await button('对话问答').trigger('click')
   expect(app.get<HTMLTextAreaElement>('textarea[name=drawerQuestion]').element.value).toBe('尚未发送的问题')
@@ -682,7 +799,7 @@ it('首次进入加载历史，切换上下文、仓库视图和抽屉后保留�
 
 it('空态按全仓和聚焦上下文提供快捷问题，快捷发送时保留手写草稿', async () => {
   const app = await render()
-  await app.get('.nav-right button').trigger('click')
+  await app.get('.topbar-qa-btn').trigger('click')
   const prompts = () => app.findAll('.chat-welcome .prompt-chips button').map(item => item.text())
   expect(app.get('.chat-welcome h4').text()).toContain('仓库')
   expect(prompts()).toEqual(['这个项目的整体架构是如何分层的？', '核心数据流是从哪里进出的？', '新人上手建议优先阅读哪些文件？'])
@@ -715,7 +832,7 @@ it('空态按全仓和聚焦上下文提供快捷问题，快捷发送时保留�
 
 it('Shift+Enter 和中文选词不提交，Enter 只发送一次，多行输入随内容增高和复位', async () => {
   const app = await render()
-  await app.get('.nav-right button').trigger('click')
+  await app.get('.topbar-qa-btn').trigger('click')
   const input = app.get<HTMLTextAreaElement>('textarea[name=drawerQuestion]')
   const log = app.get<HTMLElement>('.chat-messages').element
   Object.defineProperty(log, 'scrollHeight', { value: 380 })
@@ -758,7 +875,7 @@ it('助手使用安全 Markdown，问题、原始 HTML 和非白名单链接不�
     '![远程图片](https://example.org/image.png) https://example.org',
   ].join('\n')
   const app = await render()
-  await app.get('.nav-right button').trigger('click')
+  await app.get('.topbar-qa-btn').trigger('click')
   const answer = app.get('.chat-markdown')
   expect(app.get('.chat-question p').text()).toBe(question)
   expect(app.find('.chat-question strong, .chat-messages script, .chat-messages img').exists()).toBe(false)
@@ -819,11 +936,11 @@ it('新建对话，沿用会话 ID 多轮追问，切换和删除会话后显示
 
   app.unmount()
   const reloaded = await render()
-  await reloaded.get('.nav-right button').trigger('click')
+  await reloaded.get('.topbar-qa-btn').trigger('click')
   expect(reloaded.findAll('.chat-message')).toHaveLength(4)
 })
 
-it('快速切换账号和仓库时，各自读取并恢复独立的聊天记录和草稿', async () => {
+it('退出重登或切换仓库时，各自读取并恢复独立的聊天记录和草稿', async () => {
   projects = [project, { ...project, id: 2, name: '另一仓库' }]
   chatRoutes(1, 'chats/messages', 'POST', { question: '所有者对话' })
   chatRoutes(2, 'chats/messages', 'POST', { question: '另一仓库对话' })
@@ -831,28 +948,26 @@ it('快速切换账号和仓库时，各自读取并恢复独立的聊天记录�
   chatRoutes(1, 'chats/messages', 'POST', { question: '浏览者对话' })
   actor = owner
   const app = await render()
-  await app.get('.nav-right button').trigger('click')
+  await app.get('.topbar-qa-btn').trigger('click')
   await app.get('textarea[name=drawerQuestion]').setValue('所有者草稿')
-  await app.get('select[aria-label=快速切换账号]').setValue(viewer.id)
-  await flushPromises()
-  await app.get('.nav-right button').trigger('click')
+  await relogin(viewer)
+  await app.get('.topbar-qa-btn').trigger('click')
   expect(app.get('.chat-question').text()).toBe('浏览者对话')
   expect(app.get<HTMLTextAreaElement>('textarea[name=drawerQuestion]').element.value).toBe('')
   await app.get('textarea[name=drawerQuestion]').setValue('浏览者草稿')
-  await app.get('select[aria-label=快速切换账号]').setValue(owner.id)
-  await flushPromises()
-  await app.get('.nav-right button').trigger('click')
+  await relogin(owner)
+  await app.get('.topbar-qa-btn').trigger('click')
   expect(app.get('.chat-question').text()).toBe('所有者对话')
   expect(app.get<HTMLTextAreaElement>('textarea[name=drawerQuestion]').element.value).toBe('所有者草稿')
-  await button('另一仓库', '.repo-pills').trigger('click')
+  await button('另一仓库', '[aria-label=仓库列表]').trigger('click')
   await flushPromises()
-  await app.get('.nav-right button').trigger('click')
+  await app.get('.topbar-qa-btn').trigger('click')
   expect(mockApi).toHaveBeenCalledWith('/projects/2/chats')
   expect(app.get('.chat-question').text()).toBe('另一仓库对话')
   expect(app.get<HTMLTextAreaElement>('textarea[name=drawerQuestion]').element.value).toBe('')
-  await button(project.name, '.repo-pills').trigger('click')
+  await button(project.name, '[aria-label=仓库列表]').trigger('click')
   await flushPromises()
-  await app.get('.nav-right button').trigger('click')
+  await app.get('.topbar-qa-btn').trigger('click')
   expect(app.get('.chat-question').text()).toBe('所有者对话')
   expect(app.get<HTMLTextAreaElement>('textarea[name=drawerQuestion]').element.value).toBe('所有者草稿')
 })
@@ -866,30 +981,28 @@ it('账号切换后才返回的消息仍写回发起账号的会话', async () =
     return response
   }) as typeof api)
   const app = await render()
-  await app.get('.nav-right button').trigger('click')
+  await app.get('.topbar-qa-btn').trigger('click')
   await app.get('textarea[name=drawerQuestion]').setValue('正在等待的旧账号消息')
   await app.get('.chat-composer').trigger('submit')
   expect(app.get('.qa-thinking').text()).toBe('正在结合源码思考…')
-  await button('另一仓库', '.repo-pills').trigger('click')
+  await button('另一仓库', '[aria-label=仓库列表]').trigger('click')
   await flushPromises()
-  await app.get('.nav-right button').trigger('click')
+  await app.get('.topbar-qa-btn').trigger('click')
   expect(app.findAll('.chat-message')).toHaveLength(0)
-  await button(project.name, '.repo-pills').trigger('click')
+  await button(project.name, '[aria-label=仓库列表]').trigger('click')
   await flushPromises()
-  await app.get('.nav-right button').trigger('click')
+  await app.get('.topbar-qa-btn').trigger('click')
   expect(app.get('.chat-question').text()).toBe('正在等待的旧账号消息')
   expect(app.find('.qa-thinking').exists()).toBe(true)
-  await app.get('select[aria-label=快速切换账号]').setValue(viewer.id)
-  await flushPromises()
-  await app.get('.nav-right button').trigger('click')
+  await relogin(viewer)
+  await app.get('.topbar-qa-btn').trigger('click')
   expect(app.findAll('.chat-message')).toHaveLength(0)
   finishSend()
   await flushPromises()
   expect(app.findAll('.chat-message')).toHaveLength(0)
   expect(mockApi.mock.calls.filter(([path]) => path === '/projects/1/chats')).toHaveLength(2)
-  await app.get('select[aria-label=快速切换账号]').setValue(owner.id)
-  await flushPromises()
-  await app.get('.nav-right button').trigger('click')
+  await relogin(owner)
+  await app.get('.topbar-qa-btn').trigger('click')
   expect(app.get('.chat-question').text()).toBe('正在等待的旧账号消息')
   expect(app.find('.qa-thinking').exists()).toBe(false)
   expect(app.findAll('.chat-message')).toHaveLength(2)
@@ -907,7 +1020,7 @@ it('历史加载失败后可以重试，发送失败时草稿保留', async () =
     return handler(path, method, payload)
   }) as typeof api)
   const app = await render()
-  await app.get('.nav-right button').trigger('click')
+  await app.get('.topbar-qa-btn').trigger('click')
   await flushPromises()
   expect(app.get('.drawer-chat [role=alert]').text()).toContain('会话暂不可用')
   await button('重试加载').trigger('click')
@@ -956,7 +1069,7 @@ it('滚动超过 180px 显示回到顶部按钮，抽屉打开时让出位置', 
   window.dispatchEvent(new Event('scroll'))
   await app.vm.$nextTick()
   expect(app.get('.back-to-top').classes()).not.toContain('beside-drawer')
-  await app.get('.nav-right button').trigger('click')
+  await app.get('.topbar-qa-btn').trigger('click')
   expect(app.get('.back-to-top').classes()).toContain('beside-drawer')
   await app.get('.back-to-top').trigger('click')
   expect(scrollTo).toHaveBeenCalledExactlyOnceWith({ top: 0, behavior: 'smooth' })
@@ -1040,7 +1153,7 @@ it('报告全仓问答绑定固定提交，代码浏览切换后提示新版本�
   mockApi.mockImplementation((async (path, method, body) => path.includes('/files?revision=WORKTREE')
     ? { files: [], revision: 'WORKTREE', truncated: false } : handler(path, method, body)) as typeof api)
   const app = await render()
-  await app.get('.nav-right button').trigger('click')
+  await app.get('.topbar-qa-btn').trigger('click')
   expect(app.get('.drawer-chat').text()).toContain(pinned.slice(0, 8))
   await app.get('.prompt-chips button').trigger('click')
   await flushPromises()
@@ -1050,7 +1163,7 @@ it('报告全仓问答绑定固定提交，代码浏览切换后提示新版本�
   expect(app.find('.inspector-drawer').exists()).toBe(false)
   await button('代码仓库').trigger('click')
   await flushPromises()
-  await app.get('.nav-right button').trigger('click')
+  await app.get('.topbar-qa-btn').trigger('click')
   await app.get('[name=codeRefSelect]').setValue('WORKTREE')
   await flushPromises()
   expect(app.get('.drawer-chat').text()).toContain('当前问答版本 · WORKTREE')
@@ -1067,7 +1180,7 @@ it('子组件自行处理过期请求时也能清除会话与报告路由', asyn
   await button('检查与覆盖率').trigger('click')
   await flushPromises()
   expect(app.text()).toContain('登录代码审阅工作台')
-  expect(app.find('.repo-header').exists()).toBe(false)
+  expect(app.find('.workspace-topbar, .workspace-sidebar').exists()).toBe(false)
   expect(window.location.hash).toBe('')
 })
 

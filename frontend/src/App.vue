@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, provide, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, provide, ref } from 'vue'
 import {
   api, ApiError, setUnauthorizedHandler,
   type AiStatus, type AnalysisDetail, type AnalysisSummary, type Anchor, type AppConfig, type DrawerFocus,
@@ -26,13 +26,13 @@ const error = ref('')
 const loading = ref(false)
 const restoring = ref(true)
 const config = ref<AppConfig | null>(null)
-const accounts = ref<User[]>([])
+const roleLabels: Record<User['role'], string> = { admin: '系统管理员', user: '普通用户', developer: '开发者', reviewer: '审核者' }
 const aiStatus = ref<AiStatus | null>(null)
 const llmSettings = ref<LlmSettings | null>(null)
 const showLlm = ref(false)
 const showAccess = ref(false)
-const changingAccount = ref(false)
-const getProjectChat = createProjectChatCache(id => user.value?.id === id && !changingAccount.value)
+const loggingOut = ref(false)
+const getProjectChat = createProjectChatCache(id => user.value?.id === id && !loggingOut.value)
 provide(projectChatCacheKey, getProjectChat)
 
 const themeKey = 'impacttrace-theme'
@@ -49,6 +49,38 @@ function toggleTheme() {
 
 function updateBackToTop() { showBackToTop.value = window.scrollY > 180 }
 function scrollToTop() { window.scrollTo({ top: 0, behavior: 'smooth' }) }
+
+const sidebarKey = 'impacttrace-sidebar-collapsed'
+const sidebarCollapsed = ref(false)
+try {
+  const saved = localStorage.getItem(sidebarKey)
+  sidebarCollapsed.value = saved === 'true' || saved === '1'
+} catch {}
+const isMobile = ref(window.innerWidth <= 860)
+const mobileSidebarOpen = ref(false)
+const sidebarVisible = computed(() => isMobile.value ? mobileSidebarOpen.value : !sidebarCollapsed.value)
+const expandButton = ref<HTMLButtonElement>()
+const collapseButton = ref<HTMLButtonElement>()
+
+function resizeWorkspace() {
+  isMobile.value = window.innerWidth <= 860
+  if (!isMobile.value) mobileSidebarOpen.value = false
+}
+
+async function setSidebarOpen(open: boolean) {
+  if (isMobile.value) mobileSidebarOpen.value = open
+  else {
+    sidebarCollapsed.value = !open
+    try { localStorage.setItem(sidebarKey, String(!open)) } catch {}
+  }
+  await nextTick()
+  const button = open ? collapseButton.value : expandButton.value
+  button?.focus({ preventScroll: true })
+}
+
+function onSidebarKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && mobileSidebarOpen.value) void setSidebarOpen(false)
+}
 
 const projects = ref<Project[]>([])
 const projectId = ref<number>()
@@ -105,7 +137,7 @@ const canReview = computed(() => canManageNotes.value && user.value?.role !== 'd
 const canCreate = computed(() => !isReviewer.value && (config.value?.can_create_projects || isAdmin.value))
 const canEdit = computed(() => isAdmin.value || !isReviewer.value && (isMaintainer.value || selected.value?.owner_id === user.value?.id))
 const canConfigureAi = computed(() => !isReviewer.value && (isAdmin.value || aiStatus.value?.can_configure))
-const isServer = computed(() => config.value?.mode ? config.value.mode === 'server' : !accounts.value.length && !config.value?.can_create_projects)
+const isServer = computed(() => config.value?.mode ? config.value.mode === 'server' : Boolean(config.value && !config.value.can_create_projects))
 const contributorCount = computed(() => members.value?.filter(member => member.access_level !== 'viewer').length ?? selected.value?.member_count)
 const pullCount = computed(() => analyses.value.filter(item => item.task_type === 'pull_request' && item.latest_verdict !== 'approved').length)
 const openNoteCount = computed(() => notes.value.filter(note => !note.resolved).length)
@@ -124,7 +156,8 @@ function resetWorkspace() {
 function clearSession() {
   session++
   resetWorkspace()
-  user.value = null; config.value = null; accounts.value = []; projects.value = []; projectId.value = undefined
+  user.value = null; config.value = null; projects.value = []; projectId.value = undefined
+  mobileSidebarOpen.value = false
   aiStatus.value = null; llmSettings.value = null; showLlm.value = false; showAccess.value = false
   showForm.value = false; candidates.value = []; serverRoots.value = []; password.value = ''
 }
@@ -146,21 +179,13 @@ async function readConfig() {
   return api<AppConfig>('/config')
 }
 
-async function readAccounts() {
-  try { return await api<User[]>('/dev/accounts') }
-  catch (cause) {
-    if (cause instanceof ApiError && cause.status === 404) return []
-    throw cause
-  }
-}
-
 async function loadWorkspaceMeta() {
   const token = session
-  const [available, settings, status, localAccounts] = await Promise.all([
-    api<Project[]>('/projects'), readConfig(), api<AiStatus>('/ai/status'), readAccounts(),
+  const [available, settings, status] = await Promise.all([
+    api<Project[]>('/projects'), readConfig(), api<AiStatus>('/ai/status'),
   ])
   if (token !== session) return
-  projects.value = available; config.value = settings; aiStatus.value = status; accounts.value = localAccounts
+  projects.value = available; config.value = settings; aiStatus.value = status
 }
 
 async function login() {
@@ -176,36 +201,15 @@ async function login() {
 
 async function logout() {
   loading.value = true; error.value = ''
-  changingAccount.value = true
+  loggingOut.value = true
   try { await api('/auth/logout', 'POST'); clearSession(); writeRoute('', true) }
   catch (cause) { failure(cause) }
-  finally { loading.value = false; changingAccount.value = false }
-}
-
-async function switchAccount(event: Event) {
-  const picker = event.target as HTMLSelectElement
-  const id = Number(picker.value)
-  picker.value = String(user.value?.id ?? '')
-  if (loading.value || id === user.value?.id) return
-  const previous = { id: projectId.value, tab: activeTab.value, task: taskId.value, pane: gitPane.value }
-  loading.value = true; error.value = ''
-  changingAccount.value = true
-  try {
-    const next = await api<User>('/dev/switch-user', 'POST', { user_id: id })
-    clearSession()
-    user.value = next
-    changingAccount.value = false
-    await loadWorkspaceMeta()
-    if (projects.value.some(project => project.id === previous.id) && previous.id !== undefined) {
-      openProject(previous.id, previous.tab, previous.task)
-      gitPane.value = previous.pane
-    } else openInitialProject()
-  } catch (cause) { failure(cause) }
-  finally { loading.value = false; changingAccount.value = false }
+  finally { loading.value = false; loggingOut.value = false }
 }
 
 async function openAiSettings() {
   if (!canConfigureAi.value) return
+  mobileSidebarOpen.value = false
   const token = session
   try {
     const settings = await api<LlmSettings>('/settings/llm')
@@ -232,8 +236,11 @@ async function loadProjectForm(edit: boolean) {
 }
 
 function toggleCreate() {
+  mobileSidebarOpen.value = false
   showForm.value = !showForm.value
   if (!showForm.value) return
+  drawerFocus.value = null
+  if (window.scrollY) window.scrollTo({ top: 0 })
   editingProject.value = false
   source.value = 'remote'; remoteUrl.value = ''
   name.value = ''; repositoryPath.value = ''; description.value = ''; ownerId.value = null
@@ -247,7 +254,11 @@ function toggleEdit() {
   showForm.value = false
   name.value = selected.value.name; description.value = selected.value.description
   reviewerId.value = selected.value.reviewer_id
-  if (editingProject.value) void loadProjectForm(true)
+  if (editingProject.value) {
+    drawerFocus.value = null
+    if (window.scrollY) window.scrollTo({ top: 0 })
+    void loadProjectForm(true)
+  }
 }
 
 async function saveProject(edit: boolean) {
@@ -384,6 +395,7 @@ function selectTask(id: number | null) {
 }
 
 function openProject(id: number, tab: Tab = 'overview', task: number | null = null) {
+  mobileSidebarOpen.value = false
   resetWorkspace()
   projectId.value = id
   activeTab.value = tab
@@ -488,12 +500,16 @@ function toggleDrawer() {
 
 onUnmounted(() => {
   setUnauthorizedHandler(null)
-  session++; workspace++; changingAccount.value = true
+  session++; workspace++; loggingOut.value = true
+  window.removeEventListener('resize', resizeWorkspace)
+  window.removeEventListener('keydown', onSidebarKeydown)
   window.removeEventListener('hashchange', applyHistoryRoute)
   window.removeEventListener('scroll', updateBackToTop)
 })
 onMounted(async () => {
   setUnauthorizedHandler(expireSession)
+  window.addEventListener('resize', resizeWorkspace)
+  window.addEventListener('keydown', onSidebarKeydown)
   window.addEventListener('hashchange', applyHistoryRoute)
   window.addEventListener('scroll', updateBackToTop, { passive: true })
   updateBackToTop()
@@ -509,142 +525,173 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="shell">
-    <header class="global-nav">
-      <div class="nav-left">
-        <a class="logo" href="/" aria-label="ImpactTrace"><span class="logo-mark">IT</span><span class="logo-text">ImpactTrace</span></a>
-        <div v-if="user && !restoring" class="repo-pills" aria-label="仓库列表">
-          <button v-for="project in projects" :key="project.id" type="button" class="repo-pill"
-            :class="{ active: project.id === projectId }" :aria-pressed="project.id === projectId"
-            :disabled="loading" @click="openProject(project.id)">{{ project.name }}</button>
-          <button v-if="canCreate" type="button" class="repo-add" :disabled="loading" @click="toggleCreate">
+  <div class="workspace-shell">
+    <template v-if="user && !restoring">
+      <div v-if="mobileSidebarOpen" class="sidebar-backdrop" aria-hidden="true" @click="setSidebarOpen(false)"></div>
+      <aside v-if="sidebarVisible" class="workspace-sidebar" aria-label="工作台侧边栏">
+        <div class="sidebar-header">
+          <a class="logo" href="/" aria-label="ImpactTrace"><span class="logo-mark">IT</span><span class="logo-text">ImpactTrace</span></a>
+          <button ref="collapseButton" type="button" class="sidebar-toggle" aria-label="收起侧边栏" @click="setSidebarOpen(false)">
+            <UiIcon name="panel-left-close" />
+          </button>
+        </div>
+        <div class="sidebar-repos">
+          <h2 class="sidebar-section-label">代码仓库</h2>
+          <nav class="repo-list" aria-label="仓库列表">
+            <button v-for="project in projects" :key="project.id" type="button" class="repo-item" :title="project.name"
+              :class="{ active: project.id === projectId }" :aria-pressed="project.id === projectId"
+              :disabled="loading" @click="openProject(project.id)">
+              <UiIcon name="repo" :size="14" /><span>{{ project.name }}</span>
+            </button>
+          </nav>
+          <button v-if="canCreate" type="button" class="repo-add" :disabled="loading" :aria-expanded="showForm" @click="toggleCreate">
             <UiIcon :name="showForm ? 'close' : 'plus'" />{{ showForm ? '取消接入' : '接入仓库' }}
           </button>
         </div>
-      </div>
-      <div class="nav-right">
-        <template v-if="user && !restoring">
-          <button v-if="selected" type="button" class="btn btn-sm" :disabled="!drawerFocus && !repositoryRevision" :aria-pressed="Boolean(drawerFocus)" @click="toggleDrawer">
-            <UiIcon name="message" />问答与批注 <span v-if="openNoteCount" class="tab-count">{{ openNoteCount }}</span>
-          </button>
-          <button v-if="isAdmin || selected && isMaintainer" type="button" class="btn btn-sm" @click="showAccess = true">
-            <UiIcon name="users" />{{ isAdmin ? '成员与权限' : '仓库成员' }}
-          </button>
+        <div class="sidebar-footer">
           <button v-if="canConfigureAi" type="button" class="ai-status-btn" @click="openAiSettings">
             <UiIcon name="sparkles" :size="14" /><span>AI 模型 · {{ aiStatus?.configured ? aiStatus.model : '未配置' }}</span>
           </button>
           <span v-else-if="aiStatus" class="ai-status-btn">
             <UiIcon name="sparkles" :size="14" /><span>AI 模型 · {{ aiStatus.configured ? aiStatus.model : '未配置' }}</span>
           </span>
-          <select v-if="accounts.length" :value="user.id" aria-label="快速切换账号" :disabled="loading" @change="switchAccount">
-            <option v-for="account in accounts" :key="account.id" :value="account.id">{{ account.username }}</option>
-          </select>
-          <span class="user-chip">{{ user.username }}<template v-if="isAdmin"> · 系统管理员</template></span>
-          <button type="button" class="nav-logout" :disabled="loading" @click="logout">退出</button>
-        </template>
-        <button type="button" class="btn btn-sm theme-toggle" aria-label="切换明暗主题" @click="toggleTheme">
-          <UiIcon :name="theme === 'light' ? 'moon' : 'sun'" />{{ theme === 'light' ? '深色' : '浅色' }}
-        </button>
-      </div>
-    </header>
-
-    <div v-if="error" class="container workspace-alert">
-      <div class="alert-bar err" role="alert">
-        <span class="icon-label"><UiIcon name="alert" />{{ error }}</span>
-        <button type="button" class="icon-close" aria-label="关闭提示" @click="error = ''"><UiIcon name="close" /></button>
-      </div>
-    </div>
-    <div v-if="restoring" class="empty-box large" role="status">加载中…</div>
-    <main v-else-if="!user" class="auth-wrap">
-      <form class="card auth-card" @submit.prevent="login">
-        <h1 class="auth-title">登录代码审阅工作台</h1>
-        <label>用户名<input v-model="username" name="username" autocomplete="username" required maxlength="80" /></label>
-        <label>密码<input v-model="password" name="password" type="password" autocomplete="current-password" required maxlength="256" /></label>
-        <button class="btn btn-primary btn-block" :disabled="loading">{{ loading ? '登录中…' : '登录' }}</button>
-      </form>
-    </main>
-    <template v-else>
-      <div v-if="showForm && canCreate" class="container workspace-alert">
-        <form class="card form-panel" @submit.prevent="saveProject(false)">
-          <div class="row-gap">
-            <strong>接入仓库</strong>
-            <div class="pill-group repo-source" role="group" aria-label="仓库来源">
-              <button type="button" class="tab-pill" :class="{ active: source === 'remote' }" :aria-pressed="source === 'remote'"
-                :disabled="loading" @click="source = 'remote'"><UiIcon name="github" />GitHub / Git 链接</button>
-              <button type="button" class="tab-pill" :class="{ active: source === 'local' }" :aria-pressed="source === 'local'"
-                :disabled="loading" @click="source = 'local'"><UiIcon name="hard-drive" />本地工作副本</button>
+          <button v-if="isAdmin || selected && isMaintainer" type="button" class="sidebar-members" @click="mobileSidebarOpen = false; showAccess = true">
+            <UiIcon name="users" :size="14" />{{ isAdmin ? '成员与权限' : '仓库成员' }}
+          </button>
+          <div class="sidebar-user-card">
+            <div class="user-chip">
+              <span class="user-name" :title="user.username">{{ user.username }}</span>
+              <span class="user-role">{{ roleLabels[user.role] }}</span>
+            </div>
+            <div class="user-actions">
+              <button type="button" class="nav-logout" :disabled="loading" @click="logout"><UiIcon name="logout" :size="14" />退出</button>
+              <button type="button" class="theme-toggle" aria-label="切换明暗主题" @click="toggleTheme">
+                <UiIcon :name="theme === 'light' ? 'moon' : 'sun'" :size="14" />{{ theme === 'light' ? '深色' : '浅色' }}
+              </button>
             </div>
           </div>
-          <div class="grid-2">
-            <label v-if="source === 'remote'">仓库链接
-              <input v-model="remoteUrl" name="remoteUrl" placeholder="https://github.com/owner/repo.git" required maxlength="1000" spellcheck="false" />
-            </label>
-            <label v-else>工作副本路径<input v-model="repositoryPath" name="repositoryPath" required maxlength="1000" />
-              <small v-if="(isServer ? serverRoots : config?.repository_roots)?.length" class="muted">允许目录 {{ (isServer ? serverRoots : config?.repository_roots)?.join('、') }}</small>
-            </label>
-            <label>仓库名称
-              <input v-model="name" name="projectName" :required="source === 'local'" maxlength="100"
-                :placeholder="source === 'remote' ? '留空将自动从链接推断' : undefined" />
-            </label>
-            <label v-if="isServer">仓库所有者
-              <select v-model="ownerId" name="ownerId" required>
-                <option :value="null" disabled>选择所有者</option>
-                <option v-for="person in owners" :key="person.id" :value="person.id">{{ person.username }}</option>
-              </select>
-            </label>
-            <label>审核者（可选）
-              <select v-model="reviewerId" name="reviewerId">
-                <option :value="null">不指定审核者</option>
-                <option v-for="person in reviewers" :key="person.id" :value="person.id">{{ person.username }}</option>
-              </select>
-            </label>
-            <label>说明（可选）<input v-model="description" name="description" maxlength="2000" /></label>
-          </div>
-          <div class="row-end">
-            <button type="submit" class="btn btn-primary" :disabled="loading || isServer && !ownerId">
-              {{ loading && source === 'remote' ? '正在克隆仓库…' : '确认接入' }}
+        </div>
+      </aside>
+    </template>
+
+    <div class="shell" :inert="mobileSidebarOpen">
+      <header v-if="restoring || !user" class="auth-topbar">
+        <a class="logo" href="/" aria-label="ImpactTrace"><span class="logo-mark">IT</span><span class="logo-text">ImpactTrace</span></a>
+        <button type="button" class="theme-toggle" aria-label="切换明暗主题" @click="toggleTheme">
+          <UiIcon :name="theme === 'light' ? 'moon' : 'sun'" />
+        </button>
+      </header>
+      <header v-else class="workspace-topbar">
+        <div class="topbar-left">
+          <button v-if="sidebarCollapsed || isMobile" ref="expandButton" type="button" class="sidebar-toggle"
+            aria-label="展开侧边栏" :aria-expanded="sidebarVisible" @click="setSidebarOpen(true)">
+            <UiIcon name="panel-left" />
+          </button>
+          <template v-if="selected">
+            <h1 class="repo-name" :title="selected.name">{{ selected.name }}</h1>
+            <span v-if="refs?.current_branch" class="branch-badge" :title="refs.current_branch">
+              <UiIcon name="git-branch" :size="13" /><span>{{ refs.current_branch }}</span>
+            </span>
+            <button v-if="dirtyCount" type="button" class="dirty-badge" :title="`${dirtyCount} 处未提交变更`" @click="openGit('changes')">
+              {{ dirtyCount }}<span class="topbar-label"> 处未提交变更</span>
+            </button>
+          </template>
+          <h1 v-else class="repo-name">工作台</h1>
+        </div>
+        <template v-if="selected">
+          <nav class="repo-tabs" aria-label="仓库视图">
+            <button type="button" :class="{ active: activeTab === 'overview' }" @click="navigate('overview')"><UiIcon name="layers" />架构拓扑</button>
+            <button type="button" :class="{ active: activeTab === 'code' }" @click="navigate('code')"><UiIcon name="file-code" />代码仓库</button>
+            <button type="button" :class="{ active: activeTab === 'git' }" @click="openGit('changes')"><UiIcon name="git-branch" />提交与分支</button>
+            <button type="button" :class="{ active: activeTab === 'review' }" @click="navigate('review')">
+              <UiIcon name="git-pull-request" />合并请求 <span v-if="pullCount" class="tab-count">{{ pullCount }}</span>
+            </button>
+          </nav>
+          <div class="topbar-right">
+            <button type="button" class="btn btn-sm topbar-qa-btn" title="问答与批注" :disabled="!drawerFocus && !repositoryRevision"
+              :aria-pressed="Boolean(drawerFocus)" @click="toggleDrawer">
+              <UiIcon name="message" /><span class="topbar-label">问答与批注</span> <span v-if="openNoteCount" class="tab-count">{{ openNoteCount }}</span>
+            </button>
+            <button v-if="canEdit" type="button" class="btn btn-sm topbar-settings-btn" :title="editingProject ? '收起设置' : '仓库设置'"
+              :aria-expanded="editingProject" :disabled="loading" @click="toggleEdit">
+              <UiIcon name="settings" /><span class="topbar-label">{{ editingProject ? '收起设置' : '仓库设置' }}</span>
             </button>
           </div>
-        </form>
+        </template>
+      </header>
+      <form v-if="selected && editingProject && canEdit" class="edit-inline" @submit.prevent="saveProject(true)">
+        <input v-model="name" name="editProjectName" aria-label="仓库名称" required maxlength="100" />
+        <input v-model="description" name="editDescription" aria-label="仓库说明" maxlength="2000" />
+        <select v-model="reviewerId" name="editReviewerId" aria-label="审核者（可选）">
+          <option :value="null">不指定审核者</option>
+          <option v-for="person in reviewers" :key="person.id" :value="person.id">{{ person.username }}</option>
+        </select>
+        <button class="btn btn-primary btn-sm" :disabled="loading">保存</button>
+      </form>
+
+      <div v-if="error" class="container workspace-alert">
+        <div class="alert-bar err" role="alert">
+          <span class="icon-label"><UiIcon name="alert" />{{ error }}</span>
+          <button type="button" class="icon-close" aria-label="关闭提示" @click="error = ''"><UiIcon name="close" /></button>
+        </div>
       </div>
-      <main v-if="!selected" class="container workspace-main">
-        <p class="card empty-box large">{{ canCreate ? '尚未接入仓库。' : '暂无可访问的仓库。' }}</p>
+      <div v-if="restoring" class="empty-box large" role="status">加载中…</div>
+      <main v-else-if="!user" class="auth-wrap">
+        <form class="card auth-card" @submit.prevent="login">
+          <h1 class="auth-title">登录代码审阅工作台</h1>
+          <label>用户名<input v-model="username" name="username" autocomplete="username" required maxlength="80" /></label>
+          <label>密码<input v-model="password" name="password" type="password" autocomplete="current-password" required maxlength="256" /></label>
+          <button class="btn btn-primary btn-block" :disabled="loading">{{ loading ? '登录中…' : '登录' }}</button>
+        </form>
       </main>
       <template v-else>
-        <section class="repo-header">
-          <div class="container repo-header-inner">
-            <div class="repo-title-row">
-              <h1 class="repo-name" :title="selected.name">{{ selected.name }}</h1>
-              <span v-if="refs?.current_branch" class="branch-badge" :title="refs.current_branch">
-                <UiIcon name="git-branch" :size="13" /><span>{{ refs.current_branch }}</span>
-              </span>
-              <button v-if="dirtyCount" type="button" class="dirty-badge" @click="openGit('changes')">{{ dirtyCount }} 处未提交变更</button>
+        <div v-if="showForm && canCreate" class="container workspace-alert">
+          <form class="card form-panel" @submit.prevent="saveProject(false)">
+            <div class="row-gap">
+              <strong>接入仓库</strong>
+              <div class="pill-group repo-source" role="group" aria-label="仓库来源">
+                <button type="button" class="tab-pill" :class="{ active: source === 'remote' }" :aria-pressed="source === 'remote'"
+                  :disabled="loading" @click="source = 'remote'"><UiIcon name="github" />GitHub / Git 链接</button>
+                <button type="button" class="tab-pill" :class="{ active: source === 'local' }" :aria-pressed="source === 'local'"
+                  :disabled="loading" @click="source = 'local'"><UiIcon name="hard-drive" />本地工作副本</button>
+              </div>
             </div>
-            <nav class="repo-tabs" aria-label="仓库视图">
-              <button type="button" :class="{ active: activeTab === 'overview' }" @click="navigate('overview')"><UiIcon name="layers" />架构拓扑</button>
-              <button type="button" :class="{ active: activeTab === 'code' }" @click="navigate('code')"><UiIcon name="file-code" />代码仓库</button>
-              <button type="button" :class="{ active: activeTab === 'git' }" @click="openGit('changes')"><UiIcon name="git-branch" />提交与分支</button>
-              <button type="button" :class="{ active: activeTab === 'review' }" @click="navigate('review')">
-                <UiIcon name="git-pull-request" />合并请求 <span v-if="pullCount" class="tab-count">{{ pullCount }}</span>
-              </button>
-            </nav>
-            <div v-if="canEdit" class="repo-settings">
-              <form v-if="editingProject" class="edit-inline" @submit.prevent="saveProject(true)">
-                <input v-model="name" name="editProjectName" aria-label="仓库名称" required maxlength="100" />
-                <input v-model="description" name="editDescription" aria-label="仓库说明" maxlength="2000" />
-                <select v-model="reviewerId" name="editReviewerId" aria-label="审核者（可选）">
+            <div class="grid-2">
+              <label v-if="source === 'remote'">仓库链接
+                <input v-model="remoteUrl" name="remoteUrl" placeholder="https://github.com/owner/repo.git" required maxlength="1000" spellcheck="false" />
+              </label>
+              <label v-else>工作副本路径<input v-model="repositoryPath" name="repositoryPath" required maxlength="1000" />
+                <small v-if="(isServer ? serverRoots : config?.repository_roots)?.length" class="muted">允许目录 {{ (isServer ? serverRoots : config?.repository_roots)?.join('、') }}</small>
+              </label>
+              <label>仓库名称
+                <input v-model="name" name="projectName" :required="source === 'local'" maxlength="100"
+                  :placeholder="source === 'remote' ? '留空将自动从链接推断' : undefined" />
+              </label>
+              <label v-if="isServer">仓库所有者
+                <select v-model="ownerId" name="ownerId" required>
+                  <option :value="null" disabled>选择所有者</option>
+                  <option v-for="person in owners" :key="person.id" :value="person.id">{{ person.username }}</option>
+                </select>
+              </label>
+              <label>审核者（可选）
+                <select v-model="reviewerId" name="reviewerId">
                   <option :value="null">不指定审核者</option>
                   <option v-for="person in reviewers" :key="person.id" :value="person.id">{{ person.username }}</option>
                 </select>
-                <button class="btn btn-primary btn-sm" :disabled="loading">保存</button>
-              </form>
-              <button type="button" class="btn btn-sm" :aria-expanded="editingProject" :disabled="loading" @click="toggleEdit">
-                <UiIcon name="settings" />{{ editingProject ? '收起设置' : '仓库设置' }}
+              </label>
+              <label>说明（可选）<input v-model="description" name="description" maxlength="2000" /></label>
+            </div>
+            <div class="row-end">
+              <button type="submit" class="btn btn-primary" :disabled="loading || isServer && !ownerId">
+                {{ loading && source === 'remote' ? '正在克隆仓库…' : '确认接入' }}
               </button>
             </div>
-          </div>
-        </section>
-        <main :key="`${user.id}:${selected.id}`" class="container workspace-main stack-md">
+          </form>
+        </div>
+        <main v-if="!selected" class="container workspace-main">
+          <p class="card empty-box large">{{ canCreate ? '尚未接入仓库。' : '暂无可访问的仓库。' }}</p>
+        </main>
+        <main v-else :key="`${user.id}:${selected.id}`" class="container workspace-main stack-md">
           <div v-if="returningToReview" class="row-between">
             <button type="button" class="btn btn-sm" @click="activeTab = 'review'; returningToReview = false; architectureTask = null; drawerFocus = null; selectTask(taskId)"><UiIcon name="arrow-left" />返回合并请求</button>
             <span v-if="architectureTask" class="muted">{{ architectureTask.title }}</span>
@@ -670,13 +717,13 @@ onMounted(async () => {
               @close="drawerFocus = null" @clear-focus="focusRepository" @notes-changed="refreshNotes" @open-anchor="jumpToAnchor" />
           </Transition>
         </main>
+        <AdminAccessModal v-if="showAccess && isMaintainer" :projects="projects" :project-id="projectId" :is-admin="isAdmin"
+          @close="showAccess = false" @updated="refreshProjectPermissions" />
+        <LlmSettingsModal v-if="showLlm && canConfigureAi" :settings="llmSettings" :is-admin="canConfigureAi"
+          @close="showLlm = false" @updated="saveAiSettings" />
       </template>
-      <AdminAccessModal v-if="showAccess && isMaintainer" :projects="projects" :project-id="projectId" :is-admin="isAdmin"
-        @close="showAccess = false" @updated="refreshProjectPermissions" />
-      <LlmSettingsModal v-if="showLlm && canConfigureAi" :settings="llmSettings" :is-admin="canConfigureAi"
-        @close="showLlm = false" @updated="saveAiSettings" />
-    </template>
-    <button v-if="showBackToTop" type="button" class="btn back-to-top" :class="{ 'beside-drawer': drawerFocus }"
-      aria-label="回到顶部" @click="scrollToTop"><UiIcon name="arrow-up" /><span>回到顶部</span></button>
+      <button v-if="user && !restoring && showBackToTop" type="button" class="btn back-to-top" :class="{ 'beside-drawer': drawerFocus }"
+        aria-label="回到顶部" @click="scrollToTop"><UiIcon name="arrow-up" /><span>回到顶部</span></button>
+    </div>
   </div>
 </template>

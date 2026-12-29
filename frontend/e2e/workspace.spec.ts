@@ -94,13 +94,18 @@ async function login(page: Page, role: 'developer' | 'reviewer') {
   const credentials = Object.fromEntries(readFileSync(join(root, 'demo-credentials.txt'), 'utf8')
     .trim().split(/\r?\n/).map(line => line.split(': ')))
   await expect(page.getByRole('heading', { name: '登录代码审阅工作台' })).toBeVisible()
+  await expect(page.locator('.workspace-sidebar')).toHaveCount(0)
   await page.getByLabel('用户名').fill(role)
   await page.getByLabel('密码', { exact: true }).fill(credentials[role])
   await page.getByRole('button', { name: '登录', exact: true }).click()
-  await expect(page.locator('.user-chip')).toHaveText(role)
+  const card = page.locator('.workspace-sidebar .sidebar-user-card')
+  await expect(card.locator('.user-name')).toHaveText(role)
+  await expect(card.locator('.user-role')).toHaveText(role === 'developer' ? '开发者' : '审核者')
+  expect((await card.innerText()).split(role)).toHaveLength(2)
+  await expect(page.getByLabel('快速切换账号')).toHaveCount(0)
 }
 
-test('开发者分析固定提交、导入覆盖率并交由审核者签署', async ({ page, repo }) => {
+test('开发者分析固定提交、导入覆盖率并交由审核者签署', async ({ repo, page }) => {
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   const button = (name: string | RegExp) => page.getByRole('button', { name, exact: true })
@@ -115,15 +120,49 @@ test('开发者分析固定提交、导入覆盖率并交由审核者签署', as
     await expect(page.getByLabel('创建时立即生成 AI 解读')).not.toBeChecked()
   }
 
-  await test.step('接入仓库并下钻到组件和数据字段', async () => {
+  const sidebar = page.locator('.workspace-sidebar')
+  const repos = sidebar.getByRole('navigation', { name: '仓库列表' })
+  const views = page.getByRole('navigation', { name: '仓库视图' })
+  const checkPageWidth = async () => {
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+  }
+  const checkDesktop = async () => {
+    await expect(sidebar).toHaveCSS('width', '228px')
+    await expect(button('接入仓库')).toBeInViewport({ ratio: 1 })
+    await expect(repos.getByRole('button', { name: 'LimingjieDesktop' })).toHaveAttribute('aria-pressed', 'true')
+    for (const area of [sidebar.locator('.sidebar-repos'), repos, repos.locator('.repo-item span'), page.locator('.workspace-topbar'), page.locator('.repo-name')]) {
+      expect(await area.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
+    }
+    await expect(page.locator('.workspace-topbar')).toHaveCSS('height', '48px')
+    await expect(views.getByRole('button')).toHaveCount(4)
+    await checkPageWidth()
+  }
+
+  await test.step('登录并接入本地工作副本', async () => {
     await page.goto('/')
     await login(page, 'developer')
-    await button('+ 接入仓库').click()
-    await page.getByLabel('仓库名称').fill('文档存储')
+    await button('接入仓库').click()
+    await button('本地工作副本').click()
+    await page.getByLabel('仓库名称').fill('LimingjieDesktop')
     await page.getByLabel('工作副本路径').fill(repo.dir)
     await page.getByLabel('审核者（可选）').selectOption({ label: 'reviewer' })
     await button('确认接入').click()
     await expect(page.locator('.architecture-toolbar')).toContainText(repo.head.slice(0, 8))
+  })
+
+  await test.step('桌面和 940px 窗口保留完整仓库名和接入入口，折叠时主区占满窗口', async () => {
+    await checkDesktop()
+    await button('收起侧边栏').click()
+    await expect(sidebar).toHaveCount(0)
+    await expect(page.locator('.workspace-topbar')).toHaveCSS('width', '1440px')
+    await button('展开侧边栏').click()
+    await expect(sidebar).toBeVisible()
+    await page.setViewportSize({ width: 940, height: 800 })
+    await checkDesktop()
+    await page.setViewportSize({ width: 1440, height: 900 })
+  })
+
+  await test.step('下钻到组件和数据字段', async () => {
     const crumbs = page.getByRole('navigation', { name: '拓扑层级' }).getByRole('button')
     const level = page.locator('.topology-level')
     await expect(crumbs).toHaveText(['全仓全景'])
@@ -149,6 +188,7 @@ test('开发者分析固定提交、导入覆盖率并交由审核者签署', as
 
   await test.step('全仓问答支持多行草稿并显示本地分析回答', async () => {
     await button(/^问答与批注/).click()
+    await expect(page.locator('.inspector-drawer')).toHaveCSS('top', '48px')
     const composer = page.locator('textarea[name=drawerQuestion]')
     await expect(page.locator('.chat-welcome .prompt-chips button')).toHaveCount(3)
     await expect(button('发送')).toBeDisabled()
@@ -229,7 +269,7 @@ test('开发者分析固定提交、导入覆盖率并交由审核者签署', as
     await page.goForward()
     await expect(revision).toHaveValue(repo.base)
     await expect(highlighted.first()).toContainText('for doc_id in doc_ids:')
-    await button('← 返回合并请求').click()
+    await button('返回合并请求').click()
   })
 
   await test.step('导入实测 Cobertura 报告，导出两种附件并定位未覆盖行', async () => {
@@ -314,16 +354,36 @@ test('开发者分析固定提交、导入覆盖率并交由审核者签署', as
     expect(configRequests).toEqual([])
   })
 
-  await test.step('切回开发者验证冻结报告和移动端布局', async () => {
-    await page.getByLabel('快速切换账号').selectOption({ label: 'developer' })
+  await test.step('退出后以开发者重新登录，进入同一合并请求验证冻结状态', async () => {
+    await button('退出').click()
+    await login(page, 'developer')
+    await button('合并请求').click()
+    await page.locator('.pr-list-item').filter({ hasText: aiTitle }).click()
     await expect(page.getByText('报告已审核冻结，请点击重新分析生成新任务')).toBeVisible()
     await expect(button('AI 解读')).toBeDisabled()
     await expect(button('基于此任务重新分析（重试）')).toBeEnabled()
+  })
+
+  await test.step('移动端顶栏与标题在首屏，侧边栏可通过遮罩和选择仓库关闭', async () => {
     await page.setViewportSize({ width: 390, height: 844 })
     await page.evaluate(() => window.scrollTo(0, 0))
-    await expect(page.getByRole('navigation', { name: '仓库视图' })).toBeInViewport()
-    await expect(page.getByRole('main').getByRole('heading', { name: new RegExp(aiTitle) })).toBeInViewport()
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+    await expect(sidebar).toHaveCount(0)
+    await expect(views).toBeInViewport({ ratio: 1 })
+    await expect(views.getByRole('button')).toHaveCount(4)
+    await expect(page.getByRole('main').getByRole('heading', { name: new RegExp(aiTitle) })).toBeInViewport({ ratio: 1 })
+    await checkPageWidth()
+    const backdrop = page.locator('.sidebar-backdrop')
+    await button('展开侧边栏').click()
+    await expect(sidebar).toBeInViewport({ ratio: 1 })
+    await expect(button('接入仓库')).toBeVisible()
+    await backdrop.click()
+    await expect(sidebar).toHaveCount(0)
+    await button('展开侧边栏').click()
+    await repos.getByRole('button', { name: 'LimingjieDesktop' }).click()
+    await expect(sidebar).toHaveCount(0)
+    await expect(backdrop).toHaveCount(0)
+    await expect(page.locator('.architecture-toolbar')).toContainText(repo.head.slice(0, 8))
+    await checkPageWidth()
   })
   expect(errors).toEqual([])
 })

@@ -8,7 +8,7 @@ const names: IconName[] = [
   'git-pull-request', 'github', 'hard-drive', 'message', 'sparkles', 'send', 'plus', 'trash',
   'layers', 'workflow', 'database', 'chevron-right', 'arrow-left', 'arrow-up', 'arrow-down',
   'maximize', 'download', 'refresh', 'shield-check', 'settings', 'users', 'minus', 'arrow-right',
-  'git-commit', 'diff', 'play', 'square',
+  'git-commit', 'diff', 'play', 'square', 'panel-left', 'panel-left-close', 'logout', 'repo',
 ]
 
 it('所有图标都使用独立路径，统一尺寸、描边并对辅助技术隐藏', async () => {
@@ -42,6 +42,7 @@ it('深色主题使用指定的炭黑色板，六类拓扑卡片保持暗底和�
   try {
     const palette = {
       bg: '#050507', 'subbar-bg': '#09090C', 'canvas-bg': '#060608', 'canvas-dot': '#1D1E26',
+      'sidebar-bg': '#08080B', 'sidebar-border': '#1C1E26',
       surface: '#0D0E12', subtle: '#121318', hover: '#1A1C23', border: '#22242D',
       'border-soft': '#181A22', 'border-strong': '#323542', primary: '#F5F5F7',
       secondary: '#C6C9D2', muted: '#828694', accent: '#60A5FA', 'accent-soft': '#0F1A2E',
@@ -72,6 +73,10 @@ it('深色主题使用指定的炭黑色板，六类拓扑卡片保持暗底和�
       stripes.add(colors.getPropertyValue('--card-stripe'))
     }
     expect(stripes.size).toBe(6)
+    root.dataset.theme = 'light'
+    const light = getComputedStyle(root)
+    expect(light.getPropertyValue('--sidebar-bg').trim()).toBe('#F8FAFC')
+    expect(light.getPropertyValue('--sidebar-border').trim()).toBe('#E2E8F0')
   } finally {
     root.remove()
     style.remove()
