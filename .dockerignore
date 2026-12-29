@@ -1,7 +1,7 @@
 **
 !Dockerfile
 !backend/
-!backend/requirements.lock
+!backend/requirements-runtime.txt
 !backend/requirements-analysis.txt
 !backend/app/
 !backend/app/**
@@ -25,3 +25,7 @@
 **/.env.*
 **/.npmrc
 **/.netrc
+*.pem
+**/*.pem
+*.key
+**/*.key

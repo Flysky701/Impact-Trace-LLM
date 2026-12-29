@@ -6,9 +6,13 @@ services:
     restart: unless-stopped
     environment:
       IMPACT_MODE: server
+      # 跨机、局域网或域名部署必须设置 IMPACT_PUBLIC_URL 为浏览器实际访问的地址（含非默认端口）。
+      # 否则 Host 校验会拒绝非本机域名的请求。反向代理须保留原始 Host，公开地址用 HTTPS 时自动启用 Secure Cookie。
       IMPACT_PUBLIC_URL: ${IMPACT_PUBLIC_URL:-http://localhost:${IMPACT_PORT:-8765}}
       IMPACT_DATABASE_URL: sqlite:////var/lib/impacttrace/impacttrace.db
       IMPACT_REPOSITORY_ROOTS: /repositories
+      # 仅用于 api.openai.com。请填写容器能访问的代理地址，127.0.0.1 指向容器自身。
+      IMPACT_OPENAI_PROXY: ${IMPACT_OPENAI_PROXY:-}
     ports:
       - target: 8765
         published: "${IMPACT_PORT:-8765}"

@@ -3,5 +3,6 @@ uvicorn[standard]
 sqlalchemy>=2,<3
 pwdlib[argon2]
 httpx
+python-dotenv
 pytest
 pytest-cov

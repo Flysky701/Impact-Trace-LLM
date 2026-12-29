@@ -23,12 +23,14 @@ RUN apt-get update \
     && install -d -m 0750 -o workbench -g workbench /var/lib/impacttrace /repositories
 
 WORKDIR /app/backend
-COPY backend/requirements.lock backend/requirements-analysis.txt ./
-RUN python -m pip install --no-cache-dir -r requirements.lock -r requirements-analysis.txt
+COPY backend/requirements-runtime.txt backend/requirements-analysis.txt ./
+RUN python -m pip install --no-cache-dir -r requirements-runtime.txt -r requirements-analysis.txt
 COPY backend/app/ ./app/
 COPY analysis/profiles/ /app/analysis/profiles/
 COPY --from=frontend /build/frontend/dist/ /app/frontend/dist/
 
 USER workbench
 EXPOSE 8765
+# HTTPX expects an unset proxy when Compose supplies an empty value.
+ENTRYPOINT ["sh", "-c", "if [ -z \"$IMPACT_OPENAI_PROXY\" ]; then unset IMPACT_OPENAI_PROXY; fi; exec \"$@\"", "--"]
 CMD ["python", "-m", "uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8765"]

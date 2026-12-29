@@ -4,8 +4,9 @@ pythonpath = ["."]
 
 [tool.coverage.run]
 source = ["app"]
-branch = false
+branch = true
+omit = ["tests/*", "*/tests/*"]
 
 [tool.coverage.report]
-fail_under = 75
+# scripts/check_coverage.py checks lines separately from branches.
 show_missing = true
