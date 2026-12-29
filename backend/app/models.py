@@ -1,4 +1,4 @@
-from sqlalchemy import CheckConstraint, ForeignKey, String, Text, UniqueConstraint, create_engine, event
+from sqlalchemy import CheckConstraint, Float, ForeignKey, String, Text, UniqueConstraint, create_engine, event
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -79,21 +79,46 @@ class RepoTopologyCache(Base):
     created_at: Mapped[int]
 
 
+class CoverageReport(Base):
+    __tablename__ = "coverage_reports"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"), index=True)
+    revision: Mapped[str] = mapped_column(String(64), index=True)
+    source_name: Mapped[str] = mapped_column(String(120), default="")
+    format: Mapped[str] = mapped_column(String(30))
+    scope: Mapped[str] = mapped_column(String(200), default="full")
+    collected_at: Mapped[str] = mapped_column(String(64), default="")
+    line_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    branch_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    lines_covered: Mapped[int] = mapped_column(default=0)
+    lines_valid: Mapped[int] = mapped_column(default=0)
+    branches_covered: Mapped[int] = mapped_column(default=0)
+    branches_valid: Mapped[int] = mapped_column(default=0)
+    file_count: Mapped[int] = mapped_column(default=0)
+    payload_json: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[int]
+
+
 class AnalysisTask(Base):
     __tablename__ = "analysis_tasks"
     id: Mapped[int] = mapped_column(primary_key=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"))
     created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    parent_task_id: Mapped[int | None] = mapped_column(ForeignKey("analysis_tasks.id"), nullable=True, default=None)
     task_type: Mapped[str] = mapped_column(String(30), default="commit_compare")
     title: Mapped[str] = mapped_column(String(200))
     user_prompt: Mapped[str] = mapped_column(Text, default="")
     raw_log: Mapped[str] = mapped_column(Text, default="")
+    raw_log_source: Mapped[str] = mapped_column(String(200), default="", server_default="")
+    missing_stages: Mapped[str] = mapped_column(Text, default="", server_default="")
     base_ref: Mapped[str] = mapped_column(String(100))
     head_ref: Mapped[str] = mapped_column(String(100))
     base_sha: Mapped[str] = mapped_column(String(64))
     head_sha: Mapped[str] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(30), default="completed")
+    error_message: Mapped[str] = mapped_column(Text, default="", server_default="")
     llm_status: Mapped[str] = mapped_column(String(30), default="not_requested")
+    llm_meta_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
     result_json: Mapped[str] = mapped_column(Text)
     created_at: Mapped[int]
 
@@ -173,6 +198,16 @@ def database(url):
             ):
                 if name not in columns:
                     connection.exec_driver_sql(f"ALTER TABLE maintenance_notes ADD COLUMN {name} {definition}")
+            columns = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(analysis_tasks)")}
+            for name, definition in (
+                ("parent_task_id", "INTEGER REFERENCES analysis_tasks (id) DEFAULT NULL"),
+                ("error_message", "TEXT NOT NULL DEFAULT ''"),
+                ("llm_meta_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("raw_log_source", "VARCHAR(200) NOT NULL DEFAULT ''"),
+                ("missing_stages", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if name not in columns:
+                    connection.exec_driver_sql(f"ALTER TABLE analysis_tasks ADD COLUMN {name} {definition}")
     else:
         Base.metadata.create_all(engine)
     return engine, sessionmaker(engine, expire_on_commit=False)

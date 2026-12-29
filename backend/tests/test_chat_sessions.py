@@ -33,6 +33,8 @@ def test_chat_persistence_user_and_project_isolation(client, repository):
     assert body1["user_message"]["role"] == "user"
     assert body1["assistant_message"]["role"] == "assistant"
     assert body1["assistant_message"]["meta"]["targetLabel"] == "sample.py"
+    assert body1["user_message"]["meta"]["revision"] == repository[2]
+    assert body1["assistant_message"]["meta"]["revision"] == repository[2]
 
     # Follow-up question without naming symbol still resolves in same thread via multi-turn history
     turn2 = client.post(
@@ -47,6 +49,7 @@ def test_chat_persistence_user_and_project_isolation(client, repository):
     assert len(listed["threads"]) == 1
     assert listed["active_thread"]["id"] == thread_id
     assert [m["role"] for m in listed["active_thread"]["messages"]] == ["user", "assistant", "user", "assistant"]
+    assert all(m["meta"]["revision"] == repository[2] for m in listed["active_thread"]["messages"])
     assert client.get(f"/api/projects/{p1_id}/chats/{thread_id}").json()["message_count"] == 4
 
     # Explicit new thread creation gets titled when its first message arrives

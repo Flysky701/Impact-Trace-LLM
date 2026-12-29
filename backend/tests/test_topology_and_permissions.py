@@ -109,7 +109,8 @@ def test_admin_users_and_dynamic_project_access(client, app, repository, admin):
     for endpoint, body in (
         ("git/stage", {"all": True}), ("git/unstage", {"all": True}), ("git/commit", {"message": "blocked"}),
         ("git/branches", {"name": "blocked"}), ("git/fetch", None), ("analyses", {"title": "blocked"}),
-        (f"analyses/{task['id']}/reviews", {"verdict": "approved", "comment": "blocked"}), ("notes", note),
+        (f"analyses/{task['id']}/reviews", {"verdict": "approved", "comment": "blocked", "test_notes": "未运行"}),
+        ("notes", note),
     ):
         assert client.post(f"{route}/{endpoint}", json=body).status_code == 403
     assert client.patch(f"{route}/notes/{note_id}", json={"resolved": True}).status_code == 403
@@ -121,7 +122,9 @@ def test_admin_users_and_dynamic_project_access(client, app, repository, admin):
     (repository[0] / "sample.py").write_text("def hello():\n    return 3\n", encoding="utf-8")
     assert client.post(f"{route}/git/stage", json={"all": True}).status_code == 200
     assert client.post(f"{route}/git/commit", json={"message": "Collaborator change"}).status_code == 201
-    assert client.post(f"{route}/analyses/{task['id']}/reviews", json={"verdict": "approved", "comment": "checked"}).status_code == 201
+    assert client.post(f"{route}/analyses/{task['id']}/reviews", json={
+        "verdict": "approved", "comment": "checked", "test_notes": "仅查阅差异",
+    }).status_code == 201
     assert client.patch(f"{route}/notes/{note_id}", json={"resolved": True}).status_code == 200
     assert client.delete(f"{route}/notes/{note_id}").status_code == 204
     assert client.get("/api/config").json()["can_create_projects"] is True
@@ -135,7 +138,7 @@ def test_admin_users_and_dynamic_project_access(client, app, repository, admin):
     login(client, "review")
     assert client.get("/api/users/assignable").status_code == 200
     assert client.get(f"/api/users/assignable?project_id={project['id']}").status_code == 200
-    assert client.post(f"{route}/git/branches", json={"name": "reviewer-maintainer"}).status_code == 201
+    assert client.post(f"{route}/git/branches", json={"name": "reviewer-maintainer"}).status_code == 403
     login(client, "new-member")
     assert client.delete(f"{route}/members/2").status_code == 204
     with app.state.sessions() as db:
@@ -180,21 +183,22 @@ def test_local_switch_rotates_session_and_server_disables_routes(client, app, ad
 def test_review_quorum_uses_effective_legacy_members(client, app, repository):
     repo, base, head = repository
     with app.state.sessions() as db:
-        project = Project(name="Imported", repository_path=str(repo), owner_id=1, reviewer_id=2, created_at=1)
+        project = Project(name="Imported", repository_path=str(repo), owner_id=3, reviewer_id=2, created_at=1)
         db.add(project)
         db.commit()
     route = f"/api/projects/{project.id}"
-    login(client)
+    login(client, "other")
     assert client.get(route).json()["member_count"] == 2
     assert {m["id"]: m["access_level"] for m in client.get(f"{route}/members").json()} == {
-        1: "maintainer", 2: "collaborator",
+        3: "maintainer", 2: "collaborator",
     }
     task = client.post(f"{route}/analyses", json={
         "title": "Inspect imported project", "task_type": "pull_request", "base_ref": base, "head_ref": head,
     }).json()
     reviews = f"{route}/analyses/{task['id']}/reviews"
-    review = {"verdict": "approved", "comment": "Verified"}
-    assert client.post(reviews, json=review).status_code == 403
+    review = {"verdict": "approved", "comment": "Verified", "test_notes": "仅做代码走读"}
+    denied = client.post(reviews, json=review)
+    assert denied.status_code == 403 and "其他成员" in denied.json()["detail"]
     assert client.put(f"{route}/members", json={"user_id": 2, "access_level": "viewer"}).status_code == 200
     assert client.get(route).json()["reviewer_id"] == 2
     assert client.post(reviews, json=review).status_code == 201

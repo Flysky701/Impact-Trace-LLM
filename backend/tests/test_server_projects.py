@@ -72,9 +72,12 @@ def test_admin_assignment_and_server_git_identity(server_settings, repository, t
         assert client.post("/api/projects", json=params | {"repository_path": str(linked), "owner_id": 3}).status_code == 409
         login(client, "other")
         assert client.get(route).status_code == 404
+        assert client.patch(route, json={"name": "Unrelated"}).status_code == 404
         assert client.post(f"{route}/git/stage", json={"all": True}).status_code == 404
         login(client, "dev")
-        assert client.patch(route, json={"name": "Cannot reassign", "reviewer_id": 4}).status_code == 403
+        edited = client.patch(route, json={"name": "Owner edit", "description": "Owner description"})
+        assert edited.status_code == 200
+        assert edited.json() == project | {"name": "Owner edit", "description": "Owner description"}
         assert client.get(f"{route}/files?revision=HEAD").status_code == 200
 
         (repo / ".git" / "info" / "exclude").write_text("ignored.txt\n", encoding="utf-8")
@@ -102,7 +105,7 @@ def test_admin_assignment_and_server_git_identity(server_settings, repository, t
         response = client.patch(route, json={"name": "Assigned", "reviewer_id": 4,
                                              "owner_id": 3, "repository_path": str(clone)})
         assert response.status_code == 200, response.json()
-        assert response.json() == project | {"name": "Assigned", "reviewer_id": 4}
+        assert response.json() == edited.json() | {"name": "Assigned", "reviewer_id": 4}
         login(client, "review")
         assert client.get(route).status_code == 404
         login(client, "next-review")

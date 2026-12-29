@@ -296,6 +296,8 @@ def test_change_review_impact_radius_and_role_workflow(client, rich_repo, admin)
     tid = detail["id"]
     assert detail["status"] == "partial"
     assert detail["llm_status"] == "not_configured"
+    unconfigured = client.post(f"/api/projects/{pid}/analyses/{tid}/explain")
+    assert unconfigured.status_code == 422 and "API Key" in unconfigured.json()["detail"]
     assert detail["result"]["flowComparisons"]
     impact_symbols = {item["symbolName"] for item in detail["result"]["impactRadius"]}
     assert "Table.upsert" in impact_symbols
@@ -336,17 +338,19 @@ def test_change_review_impact_radius_and_role_workflow(client, rich_repo, admin)
         explained = client.post(f"/api/projects/{pid}/analyses/{tid}/explain")
         assert explained.status_code == 200
         assert explained.json()["llm_status"] == "generated"
+        assert explained.json()["status"] == "partial"
+        assert explained.json()["diagnostics"] == detail["diagnostics"]
         assert "前置正数编号筛选" in explained.json()["result"]["plainSummary"]["headline"]
 
-    # Both roles can contribute to projects to which they belong.
+    # Only reviewers submit reviews in the developer/reviewer workflow.
     assert client.post(f"/api/projects/{pid}/analyses/{tid}/reviews", json={
-        "verdict": "approved", "comment": "核对自己的变更记录",
-    }).status_code == 201
+        "verdict": "approved", "comment": "核对自己的变更记录", "test_notes": "尚未执行",
+    }).status_code == 403
 
     login(client, "review")
     assert client.post(f"/api/projects/{pid}/analyses", json={
         "title": "复核变更", "base_ref": base, "head_ref": head,
-    }).status_code == 201
+    }).status_code == 403
     assert client.post(f"/api/projects/{pid}/analyses/{tid}/reviews", json={
         "verdict": "approved", "comment": "缺少测试说明", "test_status": "passed", "test_notes": "",
     }).status_code == 422
@@ -362,9 +366,9 @@ def test_change_review_impact_radius_and_role_workflow(client, rich_repo, admin)
 
     listed = client.get(f"/api/projects/{pid}/analyses").json()
     matched = next(x for x in listed if x["id"] == tid)
-    assert matched["review_count"] == 2 and matched["latest_verdict"] == "attention"
+    assert matched["review_count"] == 1 and matched["latest_verdict"] == "attention"
     reopened = client.get(f"/api/projects/{pid}/analyses/{tid}").json()
-    assert len(reopened["reviews"]) == 2
+    assert reopened["reviews"] == [rev.json()]
 
 
 def test_maintenance_notes_contextual_ask_and_auto_kotlin_detection(client, rich_repo, tmp_path, admin):

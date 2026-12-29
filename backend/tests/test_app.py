@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -106,13 +107,17 @@ def test_bootstrap_is_idempotent_and_config(tmp_path, monkeypatch):
     with TestClient(app, headers={"X-Requested-With": "ImpactTrace"}) as client:
         name, password = credentials.splitlines()[0].split(": ")
         assert client.post("/api/auth/login", json={"username": name, "password": password}).status_code == 200
+    for key in list(os.environ):
+        if key.startswith(("IMPACT_", "LLM_")):
+            monkeypatch.delenv(key)
     monkeypatch.setenv("IMPACT_REPOSITORY_ROOTS", str(tmp_path))
     monkeypatch.setenv("IMPACT_SECURE_COOKIES", "1")
     monkeypatch.setenv("IMPACT_DATABASE_URL", "sqlite://")
-    actual = Settings.from_env()
+    actual = Settings.from_env(env_file=tmp_path / ".env")
     assert actual.repository_roots == (tmp_path,)
     assert actual.secure_cookies
-    assert ROOT.name == "Impact-Trace-LLM"
+    assert actual.mode == "local" and not actual.llm_api_key
+    assert ROOT == Path(__file__).resolve().parents[2]
 
 
 def test_static_frontend(tmp_path):

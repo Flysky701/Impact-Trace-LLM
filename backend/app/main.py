@@ -1,6 +1,7 @@
 import json
 import secrets
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Literal
 from urllib.parse import urlsplit
@@ -9,22 +10,28 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import git_service as git, llm_service, repo_analyzer, topology_builder
+from . import coverage_service, export_service, git_service as git, llm_service, repo_analyzer, topology_builder
 from .bootstrap import DEMO_PASSWORD, DEMO_ROLES, uses_demo_password
 from .config import Settings
 from .models import (
-    AnalysisTask, ChatMessage, ChatThread, LoginSession, MaintenanceNote, Project, ProjectMember,
+    AnalysisTask, ChatMessage, ChatThread, CoverageReport, LoginSession, MaintenanceNote, Project, ProjectMember,
     RepoOverview, RepoTopologyCache, ReviewRecord, User, database,
 )
 from .security import PASSWORDS, authenticate, timestamp, token_digest
 
 COOKIE = "impact_session"
 CONTRIBUTOR_ACCESS = ("maintainer", "collaborator")
+COVERAGE_FIELDS = (
+    "id", "project_id", "revision", "source_name", "format", "scope", "collected_at",
+    "line_rate", "branch_rate", "lines_covered", "lines_valid", "branches_covered",
+    "branches_valid", "file_count", "created_at",
+)
+FROZEN_REPORT = "该报告已有审核记录且已冻结，请点击「重新分析（新任务）」生成新报告后再解读。"
 
 
 class Credentials(BaseModel):
@@ -59,7 +66,7 @@ class ProjectInput(BaseModel):
 
 
 class ProjectUpdate(BaseModel):
-    name: str = Field(min_length=1, max_length=100)
+    name: str | None = Field(default=None, min_length=1, max_length=100)
     description: str = Field(default="", max_length=2000)
     reviewer_id: int | None = None
 
@@ -85,9 +92,24 @@ class AnalysisInput(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     user_prompt: str = Field(default="", max_length=4000)
     raw_log: str = Field(default="", max_length=12000)
+    raw_log_source: str = Field(default="", max_length=200)
+    missing_stages: str = Field(default="", max_length=2000)
     base_ref: str = Field(default="HEAD~1", min_length=1, max_length=200)
     head_ref: str = Field(default="HEAD", min_length=1, max_length=200)
     use_llm: bool = False
+
+
+class AnalysisRetryInput(BaseModel):
+    use_llm: bool | None = None
+
+
+class CoverageInput(BaseModel):
+    revision: str = Field(min_length=1, max_length=200)
+    source_name: str = Field(default="覆盖率报告", max_length=120)
+    scope: str = Field(default="full", max_length=200)
+    content: str
+    format: Literal["auto", "cobertura_xml", "coverage_json"] = "auto"
+    collected_at: str = Field(default="", max_length=64)
 
 
 class ReviewInput(BaseModel):
@@ -150,13 +172,11 @@ def user_json(user):
 
 
 def resolve_project_access(db, project: Project, user: User) -> str | None:
-    if user.role == "admin":
+    if user.role == "admin" or project.owner_id == user.id:
         return "maintainer"
     member = db.get(ProjectMember, (project.id, user.id))
     if member:
         return member.access_level
-    if project.owner_id == user.id:
-        return "maintainer"
     if project.reviewer_id == user.id:
         return "collaborator"
     return None
@@ -168,11 +188,12 @@ def project_memberships(db, projects):
         members = {}
         if project.reviewer_id is not None:
             members[project.reviewer_id] = "collaborator"
-        members[project.owner_id] = "maintainer"
         memberships[project.id] = members
     if memberships:
         for member in db.scalars(select(ProjectMember).where(ProjectMember.project_id.in_(memberships))):
             memberships[member.project_id][member.user_id] = member.access_level
+        for project in projects:
+            memberships[project.id][project.owner_id] = "maintainer"
     return memberships
 
 
@@ -232,39 +253,107 @@ def chat_thread_json(row: ChatThread, message_count: int = 0):
     }
 
 
-def chat_message_json(row: ChatMessage):
+def json_object(value):
     try:
-        meta = json.loads(row.meta_json) if row.meta_json else {}
-    except ValueError:
-        meta = {}
+        parsed = json.loads(value)
+    except (ValueError, TypeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def chat_message_json(row: ChatMessage):
     return {
         "id": row.id,
         "thread_id": row.thread_id,
         "role": row.role,
         "content": row.content,
-        "meta": meta,
+        "meta": json_object(row.meta_json),
         "created_at": row.created_at,
     }
 
 
-def task_summary_json(task: AnalysisTask, review_count: int = 0, latest_verdict: str | None = None):
-    data = json.loads(task.result_json)
+def normalized_diagnostics(result):
+    raw = result.get("diagnostics") or {}
+    defaults = {
+        "changedFileCount": len(result.get("fileChanges", [])),
+        "changedFlowCount": len(result.get("flowComparisons", [])),
+        "impactCount": len(result.get("impactRadius", [])),
+        "parseErrorFiles": len(raw.get("parseErrorFilePaths") or []),
+        "parseErrorFilePaths": [], "skippedFiles": [],
+        "unresolvedCallCount": len(raw.get("unresolvedCalls") or []),
+        "unresolvedCalls": [], "truncated": False, "truncationReason": "",
+    }
+    return defaults | {key: value for key, value in raw.items() if value is not None}
+
+
+def task_result(task):
+    result = json.loads(task.result_json)
+    result["diagnostics"] = normalized_diagnostics(result)
+    result["existingTests"] = result.get("existingTests") or []
+    return result
+
+
+def llm_metadata(summary):
+    metadata = summary.get("metadata") or {}
+    fields = ("model", "promptVersion", "latencyMs", "usage", "llmError", "droppedAnchorsCount")
+    return {key: value for key in fields
+            if (value := metadata.get(key, summary.get(key))) not in (None, "", {})}
+
+
+def snapshot_explanation_input(project, task, result):
+    changes = result.get("fileChanges", [])
+    flows = result.get("flowComparisons", [])
+    impacts = result.get("impactRadius", [])
+    tests = result.get("existingTests") or []
+    pack = {
+        "repoName": project.name,
+        "userPrompt": task.user_prompt,
+        "changedFiles": [
+            {"path": item["path"], "status": item.get("status"), "additions": item.get("additions", 0),
+             "deletions": item.get("deletions", 0), "diff": (item.get("diff") or "")[:1500]}
+            for item in changes[:8]
+        ],
+        "changedFlows": [
+            {"title": flow.get("plainTitle"), "symbol": flow.get("symbolName"),
+             "path": flow.get("path"), "status": flow.get("status")} for flow in flows[:6]
+        ],
+        "impactedCallers": [
+            {"symbol": item.get("symbolName"), "chain": item.get("chain"), "anchor": item.get("anchor")}
+            for item in impacts[:8]
+        ],
+        "existingTests": tests[:6],
+    }
+    # Diff hunks may be truncated. Only the snapshot paths can be verified without reopening the repo.
+    paths = {item.get("path") for group in (changes, flows, tests) for item in group}
+    paths.update(item.get("oldPath") for item in changes)
+    paths.update((item.get("anchor") or {}).get("path") for item in impacts)
+    return pack, {path for path in paths if path}
+
+
+def task_summary_json(task: AnalysisTask, review_count: int = 0, latest_verdict: str | None = None, *, result=None):
+    data = task_result(task) if result is None else result
     return {
         "id": task.id,
         "project_id": task.project_id,
         "created_by": task.created_by,
+        "parent_task_id": task.parent_task_id,
         "task_type": task.task_type,
         "title": task.title,
         "user_prompt": task.user_prompt,
+        "raw_log_source": task.raw_log_source,
+        "missing_stages": task.missing_stages,
         "base_ref": task.base_ref,
         "head_ref": task.head_ref,
         "base_sha": task.base_sha,
         "head_sha": task.head_sha,
         **({"base_tip_sha": data["baseTipSha"]} if "baseTipSha" in data else {}),
         "status": task.status,
+        "error_message": task.error_message,
         "llm_status": task.llm_status,
+        "llm_meta": json_object(task.llm_meta_json),
         "headline": data.get("plainSummary", {}).get("headline", ""),
-        "diagnostics": data.get("diagnostics", {}),
+        "diagnostics": data["diagnostics"],
+        "existingTests": data["existingTests"],
         "review_count": review_count,
         "latest_verdict": latest_verdict,
         "created_at": task.created_at,
@@ -272,11 +361,33 @@ def task_summary_json(task: AnalysisTask, review_count: int = 0, latest_verdict:
 
 
 def task_detail_json(task: AnalysisTask, reviews: list[dict]):
+    result = task_result(task)
     return {
-        **task_summary_json(task, len(reviews), reviews[0]["verdict"] if reviews else None),
+        **task_summary_json(task, len(reviews), reviews[0]["verdict"] if reviews else None, result=result),
         "raw_log": task.raw_log,
-        "result": json.loads(task.result_json),
+        "result": result,
         "reviews": reviews,
+    }
+
+
+def project_reports(db, project_id, *, include_files=False):
+    columns = [getattr(CoverageReport, key) for key in COVERAGE_FIELDS]
+    if include_files:
+        columns.append(CoverageReport.payload_json.label("files"))
+    query = select(*columns).where(CoverageReport.project_id == project_id).order_by(
+        CoverageReport.created_at.desc(), CoverageReport.id.desc(),
+    )
+    return [dict(row) for row in db.execute(query).mappings()]
+
+
+def task_checks(db, task, result):
+    reports = project_reports(db, task.project_id, include_files=True)
+    return {
+        "task_id": task.id, "base_sha": task.base_sha, "head_sha": task.head_sha,
+        "diagnostics": result["diagnostics"],
+        "existingTests": result["existingTests"],
+        "suggestedTests": result.get("plainSummary", {}).get("testSuggestions", []),
+        "coverage": coverage_service.evaluate_task_coverage(task.head_sha, result.get("fileChanges", []), reports),
     }
 
 
@@ -387,14 +498,13 @@ def create_app(settings=None):
             raise HTTPException(403, "此操作需要项目维护者或协作者权限。")
         return user
 
-    def project_git_writer(project=Depends(project_access), user=Depends(current_user), db=Depends(db_session)):
-        access = resolve_project_access(db, project, user)
-        if access != "maintainer" and (access != "collaborator" or user.role == "reviewer"):
-            raise HTTPException(403, "当前账号无权修改工作副本。")
+    def project_analyzer(user=Depends(project_contributor)):
+        if user.role == "reviewer":
+            raise HTTPException(403, "审核者不能执行研发操作。")
         return user
 
     def project_maintainer(project=Depends(project_access), user=Depends(current_user), db=Depends(db_session)):
-        if resolve_project_access(db, project, user) != "maintainer":
+        if user.role == "reviewer" or resolve_project_access(db, project, user) != "maintainer":
             raise HTTPException(403, "此操作需要项目维护者权限。")
         return project
 
@@ -542,6 +652,7 @@ def create_app(settings=None):
         if data.password is not None:
             validate_account_password(data.password)
             row.password_hash = PASSWORDS.hash(data.password)
+            db.execute(delete(LoginSession).where(LoginSession.user_id == row.id))
         if data.role is not None:
             row.role = data.role
         db.commit()
@@ -625,7 +736,8 @@ def create_app(settings=None):
         if server_mode:
             common_dir = git.common_git_directory(path)
             # The lock covers both the lookup and insert, including requests served by other processes.
-            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            if db.bind.dialect.name == "sqlite":
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             for registered_path in db.scalars(select(Project.repository_path)):
                 registered = Path(registered_path).resolve()
                 if git.same_directory(registered, path):
@@ -653,12 +765,14 @@ def create_app(settings=None):
         return project_json(project, user, project_memberships(db, [project])[project.id])
 
     @app.patch("/api/projects/{project_id}")
-    def update_project(project_id: int, data: ProjectUpdate, user=Depends(current_user), db=Depends(db_session)):
-        if server_mode and user.role != "admin":
-            raise HTTPException(403, "只有系统管理员可以调整服务器项目分配。")
-        project = project_maintainer(project_access(project_id, user, db), user, db)
-        if not data.name.strip():
-            raise HTTPException(422, "项目名称不能为空。")
+    def update_project(data: ProjectUpdate, project=Depends(project_maintainer),
+                       user=Depends(current_user), db=Depends(db_session)):
+        if "name" in data.model_fields_set:
+            if not data.name or not data.name.strip():
+                raise HTTPException(422, "项目名称不能为空。")
+            project.name = data.name.strip()
+        if "description" in data.model_fields_set:
+            project.description = data.description.strip()
         if "reviewer_id" in data.model_fields_set and project.reviewer_id != data.reviewer_id:
             validate_reviewer(db, data.reviewer_id)
             if project.reviewer_id is not None and project.reviewer_id != project.owner_id:
@@ -668,8 +782,6 @@ def create_app(settings=None):
             project.reviewer_id = data.reviewer_id
             if project.reviewer_id is not None:
                 set_member(db, project.id, project.reviewer_id, "collaborator", replace=False)
-        project.name = data.name.strip()
-        project.description = data.description.strip()
         db.commit()
         return project_json(project, user, project_memberships(db, [project])[project.id])
 
@@ -681,6 +793,8 @@ def create_app(settings=None):
 
     @app.put("/api/projects/{project_id}/members")
     def put_member(data: MemberInput, project=Depends(project_maintainer), db=Depends(db_session)):
+        if data.user_id == project.owner_id:
+            raise HTTPException(400, "不能修改项目所有者的权限等级。")
         row = db.get(User, data.user_id)
         if row is None:
             raise HTTPException(404, "账号不存在。")
@@ -721,25 +835,25 @@ def create_app(settings=None):
         return git.worktree_diff(path, file, staged=staged)
 
     @app.post("/api/projects/{project_id}/git/branches", status_code=201)
-    def new_feature_branch(data: GitBranchInput, _=Depends(project_git_writer), path=Depends(project_repository)):
+    def new_feature_branch(data: GitBranchInput, _=Depends(project_analyzer), path=Depends(project_repository)):
         return git.create_branch(path, data.name)
 
     @app.post("/api/projects/{project_id}/git/fetch")
-    def fetch_git_origin(_=Depends(project_git_writer), path=Depends(project_repository)):
+    def fetch_git_origin(_=Depends(project_analyzer), path=Depends(project_repository)):
         if not server_mode:
             raise HTTPException(403, "同步远端分支仅在服务器模式可用。")
         return git.fetch_origin(path)
 
     @app.post("/api/projects/{project_id}/git/stage")
-    def stage_git_files(data: GitStageInput, _=Depends(project_git_writer), path=Depends(project_repository)):
+    def stage_git_files(data: GitStageInput, _=Depends(project_analyzer), path=Depends(project_repository)):
         return git.stage_files(path, data.files, all_changes=data.all)
 
     @app.post("/api/projects/{project_id}/git/unstage")
-    def unstage_git_files(data: GitStageInput, _=Depends(project_git_writer), path=Depends(project_repository)):
+    def unstage_git_files(data: GitStageInput, _=Depends(project_analyzer), path=Depends(project_repository)):
         return git.unstage_files(path, data.files, all_changes=data.all)
 
     @app.post("/api/projects/{project_id}/git/commit", status_code=201)
-    def commit_git_changes(data: GitCommitInput, user=Depends(project_git_writer), path=Depends(project_repository)):
+    def commit_git_changes(data: GitCommitInput, user=Depends(project_analyzer), path=Depends(project_repository)):
         identity = (user.username, f"impacttrace-user-{user.id}@users.noreply.invalid") if server_mode else None
         return git.create_commit(path, data.message, identity=identity)
 
@@ -819,7 +933,7 @@ def create_app(settings=None):
         return topology_builder.overlay_note_counts(topology | {"repoName": project.name}, notes)
 
     @app.post("/api/projects/{project_id}/overview/generate")
-    def generate_overview(data: OverviewGenerateInput, project=Depends(project_access),
+    def generate_overview(data: OverviewGenerateInput, project=Depends(project_access), _=Depends(project_analyzer),
                           path=Depends(project_repository), db=Depends(db_session)):
         resolved = "WORKTREE" if data.revision == "WORKTREE" else git.resolve_revision(path, data.revision)
         lang, profile, snap = repo_analyzer.load_snapshot(path, resolved)
@@ -851,6 +965,28 @@ def create_app(settings=None):
             db.commit()
         return overview
 
+    @app.get("/api/projects/{project_id}/coverage")
+    def list_coverage(project=Depends(project_access), db=Depends(db_session)):
+        return project_reports(db, project.id)
+
+    @app.post("/api/projects/{project_id}/coverage", status_code=201)
+    def import_coverage(data: CoverageInput, project=Depends(project_access), _=Depends(project_analyzer),
+                        path=Depends(project_repository), db=Depends(db_session)):
+        revision = git.resolve_revision(path, data.revision.strip())
+        try:
+            parsed = coverage_service.parse_coverage_payload(data.content, data.format)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        row = CoverageReport(
+            project_id=project.id, revision=revision, source_name=data.source_name.strip() or "覆盖率报告",
+            scope=data.scope.strip() or "full", created_at=timestamp(),
+            collected_at=data.collected_at.strip() or datetime.now(timezone.utc).isoformat(),
+            payload_json=json.dumps(parsed.pop("files"), ensure_ascii=False), **parsed,
+        )
+        db.add(row)
+        db.commit()
+        return {key: getattr(row, key) for key in COVERAGE_FIELDS}
+
     @app.get("/api/projects/{project_id}/analyses")
     def list_analyses(project=Depends(project_access), db=Depends(db_session)):
         tasks = list(db.scalars(
@@ -873,13 +1009,15 @@ def create_app(settings=None):
 
     @app.post("/api/projects/{project_id}/analyses", status_code=201)
     def create_analysis(data: AnalysisInput, project=Depends(project_access),
-                        user=Depends(project_contributor), path=Depends(project_repository), db=Depends(db_session)):
+                        user=Depends(project_analyzer), path=Depends(project_repository), db=Depends(db_session)):
+        return run_analysis(data, project, user, path, db)
+
+    def run_analysis(data, project, user, path, db, *, parent_task_id=None):
         if not data.title.strip():
             raise HTTPException(422, "请填写变更说明或任务标题。")
         if data.task_type == "ai_change" and not data.user_prompt.strip():
             raise HTTPException(422, "记录 AI 修改任务时，请填写当时提出的修改要求。")
         base_ref, head_ref = data.base_ref.strip(), data.head_ref.strip()
-        base, head = base_ref, head_ref
         pr_files, base_tip = None, None
         if data.task_type == "pull_request":
             if not {"base_ref", "head_ref"} <= data.model_fields_set:
@@ -888,28 +1026,51 @@ def create_app(settings=None):
             pr_files = git.pull_request_files(path, base, head)
             if not pr_files:
                 raise HTTPException(422, "来源版本相对于共同祖先没有文件改动。")
-        use_llm = data.use_llm and pr_files is None
-        cfg = llm_service.get_llm_config(db, settings) if use_llm else None
-        result = repo_analyzer.analyze_change(
-            path, project.name, base, head,
-            user_prompt=data.user_prompt.strip(), llm_cfg=cfg, use_llm=use_llm,
-            pull_request_files=pr_files,
-        )
+        else:
+            base = "WORKTREE" if base_ref == "WORKTREE" else git.resolve_revision(path, base_ref)
+            head = "WORKTREE" if head_ref == "WORKTREE" else git.resolve_revision(path, head_ref)
+        cfg = llm_service.get_llm_config(db, settings) if data.use_llm else None
+        error_message = ""
+        try:
+            result = repo_analyzer.analyze_change(
+                path, project.name, base, head,
+                user_prompt=data.user_prompt.strip(), llm_cfg=cfg, use_llm=data.use_llm,
+                pull_request_files=pr_files,
+            )
+        except (HTTPException, git.RepositoryError):
+            raise
+        except Exception as exc:
+            error_message = str(exc)[:1000]
+            result = {
+                "baseSha": base, "headSha": head, "headCommit": head, "language": "",
+                "status": "failed", "llmStatus": "not_requested",
+                "plainSummary": {"mode": "heuristic", "model": "", "headline": "静态分析失败",
+                                 "beforeVsAfter": "", "riskPoints": [], "testSuggestions": []},
+                "fileChanges": [], "flowComparisons": [], "impactRadius": [], "existingTests": [],
+            }
         if base_tip is not None:
             result["baseTipSha"] = base_tip
+        meta = llm_metadata(result.get("plainSummary", {}))
+        if cfg and result["llmStatus"] in ("generated", "failed"):
+            meta.setdefault("model", cfg["model"])
         task = AnalysisTask(
             project_id=project.id,
             created_by=user.id,
+            parent_task_id=parent_task_id,
             task_type=data.task_type,
             title=data.title.strip(),
             user_prompt=data.user_prompt.strip(),
             raw_log=data.raw_log.strip(),
+            raw_log_source=data.raw_log_source.strip(),
+            missing_stages=data.missing_stages.strip(),
             base_ref=base_ref,
             head_ref=head_ref,
             base_sha=result["baseSha"],
             head_sha=result["headSha"],
             status=result["status"],
+            error_message=error_message,
             llm_status=result["llmStatus"],
+            llm_meta_json=json.dumps(meta, ensure_ascii=False),
             result_json=json.dumps(result, ensure_ascii=False),
             created_at=timestamp(),
         )
@@ -917,52 +1078,106 @@ def create_app(settings=None):
         db.commit()
         return task_detail_json(task, [])
 
-    @app.get("/api/projects/{project_id}/analyses/{task_id}")
-    def get_analysis(task_id: int, project=Depends(project_access), db=Depends(db_session)):
+    def project_task(task_id: int, project=Depends(project_access), db=Depends(db_session)):
         task = db.get(AnalysisTask, task_id)
         if not task or task.project_id != project.id:
             raise HTTPException(404, "审阅记录不存在。")
+        return task
+
+    @app.post("/api/projects/{project_id}/analyses/{task_id}/retry", status_code=201)
+    def retry_analysis(data: AnalysisRetryInput | None = None, project=Depends(project_access),
+                       user=Depends(project_analyzer), task=Depends(project_task),
+                       path=Depends(project_repository), db=Depends(db_session)):
+        use_llm = data.use_llm if data else None
+        request = AnalysisInput(
+            task_type=task.task_type, title=task.title, user_prompt=task.user_prompt,
+            raw_log=task.raw_log, raw_log_source=task.raw_log_source, missing_stages=task.missing_stages,
+            base_ref=task.base_ref, head_ref=task.head_ref,
+            use_llm=task.llm_status != "not_requested" if use_llm is None else use_llm,
+        )
+        return run_analysis(request, project, user, path, db, parent_task_id=task.id)
+
+    @app.get("/api/projects/{project_id}/analyses/{task_id}")
+    def get_analysis(task=Depends(project_task), db=Depends(db_session)):
         rows = list(db.scalars(
             select(ReviewRecord).where(ReviewRecord.task_id == task.id).order_by(ReviewRecord.id.desc())
         ))
-        users_map = {u.id: u for u in db.scalars(select(User))} if rows else {}
+        users_map = {u.id: u for u in db.scalars(select(User).where(User.id.in_({r.author_id for r in rows})))} if rows else {}
         return task_detail_json(task, [review_json(r, users_map) for r in rows])
+
+    @app.get("/api/projects/{project_id}/analyses/{task_id}/checks")
+    def get_checks(task=Depends(project_task), db=Depends(db_session)):
+        return task_checks(db, task, task_result(task))
+
+    @app.get("/api/projects/{project_id}/analyses/{task_id}/export")
+    def export_analysis(format: Literal["markdown", "json"] = "markdown", project=Depends(project_access),
+                        task=Depends(project_task), db=Depends(db_session)):
+        project_meta = {key: getattr(project, key) for key in ("id", "name", "description", "repository_path")}
+        detail = get_analysis(task, db)
+        result = detail["result"]
+        summary = result.get("plainSummary", {})
+        summary.update(llm_metadata(summary))
+        checks = task_checks(db, task, result)
+        extension = "md" if format == "markdown" else "json"
+        headers = {"Content-Disposition": f'attachment; filename="impact-report-{task.id}.{extension}"'}
+        if format == "markdown":
+            return Response(export_service.export_task_markdown(project_meta, detail, checks),
+                            media_type="text/markdown; charset=utf-8", headers=headers)
+        return JSONResponse(export_service.export_task_json(project_meta, detail, checks),
+                            media_type="application/json; charset=utf-8", headers=headers)
 
     @app.post("/api/projects/{project_id}/analyses/{task_id}/explain")
-    def explain_analysis(task_id: int, project=Depends(project_access),
-                         _=Depends(project_contributor), path=Depends(project_repository), db=Depends(db_session)):
-        task = db.get(AnalysisTask, task_id)
-        if not task or task.project_id != project.id:
-            raise HTTPException(404, "审阅记录不存在。")
+    def explain_analysis(project=Depends(project_access), _=Depends(project_analyzer),
+                         task=Depends(project_task), db=Depends(db_session)):
+        reviews = select(ReviewRecord.id).where(ReviewRecord.task_id == task.id)
+        if db.scalar(reviews.limit(1)) is not None:
+            raise HTTPException(409, FROZEN_REPORT)
+        if task.status == "failed":
+            raise HTTPException(409, "静态分析失败，请先重新分析。")
         cfg = llm_service.get_llm_config(db, settings)
-        existing = json.loads(task.result_json) if task.task_type == "pull_request" else None
-        updated = repo_analyzer.analyze_change(
-            path, project.name, task.base_sha, task.head_sha,
-            user_prompt=task.user_prompt, llm_cfg=cfg, use_llm=True,
-            pull_request_files=existing["fileChanges"] if existing is not None else None,
-        )
-        if existing is not None:
-            updated["baseTipSha"] = existing["baseTipSha"]
-        if updated["llmStatus"] == "not_configured":
+        if not cfg.get("api_key"):
             raise llm_service.LLMError("尚未配置 API Key，请先在右上角「AI 模型设置」中填入密钥。")
-        if updated["llmStatus"] == "failed":
-            raise llm_service.LLMError(updated["plainSummary"].get("llmError") or "AI 解读生成未完成。")
-        task.llm_status = updated["llmStatus"]
-        task.status = updated["status"]
-        task.result_json = json.dumps(updated, ensure_ascii=False)
+        result = json.loads(task.result_json)
+        summary = result.setdefault("plainSummary", {})
+        pack, paths = snapshot_explanation_input(project, task, result)
+        try:
+            generated = llm_service.explain_change_with_llm(cfg, pack, paths)
+            if not isinstance(generated, dict) or not isinstance(generated.get("headline"), str):
+                raise llm_service.LLMError("模型返回的变更解读格式无效。")
+            meta = llm_metadata(generated)
+            meta.setdefault("model", cfg["model"])
+        except Exception as exc:
+            message = str(exc) or "AI 解读生成未完成。"
+            summary["llmError"] = message
+            meta = {"model": cfg["model"], "llmError": message}
+            result["llmStatus"], result["status"] = "failed", "partial"
+        else:
+            summary.pop("llmError", None)
+            summary.update(generated)
+            result["llmStatus"] = "generated"
+            diag = normalized_diagnostics(result)
+            partial = diag["parseErrorFiles"] or diag["skippedFiles"] or diag["truncated"]
+            result["status"] = "partial" if partial else "completed"
+
+        # A reviewer can freeze the report during the model call. Guard the write itself too.
+        saved = db.execute(
+            update(AnalysisTask).where(AnalysisTask.id == task.id, ~reviews.exists())
+            .values(status=result["status"], llm_status=result["llmStatus"],
+                    llm_meta_json=json.dumps(meta, ensure_ascii=False),
+                    result_json=json.dumps(result, ensure_ascii=False))
+            .execution_options(synchronize_session=False)
+        )
+        if saved.rowcount == 0:
+            raise HTTPException(409, FROZEN_REPORT)
         db.commit()
-        rows = list(db.scalars(
-            select(ReviewRecord).where(ReviewRecord.task_id == task.id).order_by(ReviewRecord.id.desc())
-        ))
-        users_map = {u.id: u for u in db.scalars(select(User))} if rows else {}
-        return task_detail_json(task, [review_json(r, users_map) for r in rows])
+        db.refresh(task)
+        return task_detail_json(task, [])
 
     @app.post("/api/projects/{project_id}/analyses/{task_id}/reviews", status_code=201)
-    def create_review(task_id: int, data: ReviewInput, project=Depends(project_access),
-                      user=Depends(project_contributor), db=Depends(db_session)):
-        task = db.get(AnalysisTask, task_id)
-        if not task or task.project_id != project.id:
-            raise HTTPException(404, "审阅记录不存在。")
+    def create_review(data: ReviewInput, project=Depends(project_access),
+                      user=Depends(project_contributor), task=Depends(project_task), db=Depends(db_session)):
+        if user.role == "developer":
+            raise HTTPException(403, "开发者不可自审，请由审核者提交审核记录。")
         if task.task_type == "pull_request" and task.created_by == user.id:
             members = project_memberships(db, [project])[project.id]
             collab_count = sum(access in CONTRIBUTOR_ACCESS for access in members.values())
@@ -970,8 +1185,8 @@ def create_app(settings=None):
                 raise HTTPException(403, "多人协作仓库中，请由其他成员审阅你发起的合并请求。")
         if not data.comment.strip():
             raise HTTPException(422, "请填写具体的审阅意见。")
-        if data.test_status != "not_run" and not data.test_notes.strip():
-            raise HTTPException(422, "记录测试结果时，请补充验证步骤或结果说明。")
+        if not data.test_notes.strip():
+            raise HTTPException(422, "请填写测试说明或未执行原因。")
         record = ReviewRecord(
             task_id=task.id,
             author_id=user.id,
@@ -1155,15 +1370,19 @@ def create_app(settings=None):
             raise HTTPException(422, "请输入你想了解的问题。")
         thread = owned_chat_thread(db, project.id, user.id, data.thread_id) if data.thread_id is not None else None
         prior_msgs = thread_messages(db, thread.id) if thread is not None else []
-        history = [{"role": m.role, "content": m.content} for m in prior_msgs[-6:]]
+        raw_rev = data.revision.strip() or "HEAD"
+        resolved_revision = "WORKTREE" if raw_rev == "WORKTREE" else git.resolve_revision(path, raw_rev)
+        history = [
+            {"role": m.role, "content": m.content} for m in prior_msgs
+            if json_object(m.meta_json).get("revision") in (None, "", resolved_revision)
+        ][-6:]
         cfg = llm_service.get_llm_config(db, settings)
         active_notes = active_note_summaries(db, project.id)
         target_label = data.target_label.strip()
         target_path = data.target_path.strip()
-        revision = data.revision.strip() or "HEAD"
         # Run repository/LLM work before any DB writes so SQLite holds no write lock while budget reserves quota.
         answer = repo_analyzer.ask_repository(
-            path, project.name, question, revision=revision,
+            path, project.name, question, revision=resolved_revision,
             target_path=target_path, target_line=data.target_line,
             target_label=target_label, notes=active_notes,
             llm_cfg=cfg, history=history,
@@ -1179,7 +1398,7 @@ def create_app(settings=None):
             thread.title = question[:36]
         user_meta = {
             "targetLabel": target_label, "targetPath": target_path,
-            "targetLine": data.target_line, "revision": revision,
+            "targetLine": data.target_line, "revision": resolved_revision,
         }
         assistant_meta = {
             "mode": answer.get("mode", "heuristic"),
@@ -1187,7 +1406,7 @@ def create_app(settings=None):
             "keyPoints": answer.get("keyPoints", []),
             "anchors": answer.get("anchors", []),
             "targetLabel": target_label,
-            "revision": revision,
+            "revision": resolved_revision,
         }
         user_msg = ChatMessage(
             thread_id=thread.id, role="user", content=question,

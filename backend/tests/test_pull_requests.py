@@ -48,7 +48,7 @@ def test_pull_request_freezes_merge_base_files_and_review(client, repository):
     assert (pr["base_ref"], pr["head_ref"], pr["base_sha"], pr["head_sha"], pr["base_tip_sha"]) == (
         "target", "feature", ancestor, head, target_tip,
     )
-    assert pr["llm_status"] == "not_requested"
+    assert pr["llm_status"] == "not_configured"
     assert pr["user_prompt"] == "Review old callers"
     files = {change["path"]: change for change in pr["result"]["fileChanges"]}
     assert set(files) == {"before.txt", "blob.bin", "settings.toml", "logic/rules.py", "新文件.md", "added long.txt"}
@@ -80,9 +80,9 @@ def test_pull_request_freezes_merge_base_files_and_review(client, repository):
 
     git.git(repo, "branch", "-f", "feature", "target")
     detail_url = f"{url}/{pr['id']}"
-    review = {"verdict": "approved", "comment": "Checked the caller"}
+    review = {"verdict": "approved", "comment": "Checked the caller", "test_notes": "Static review only"}
     denied = client.post(f"{detail_url}/reviews", json=review)
-    assert denied.status_code == 403 and "其他成员" in denied.json()["detail"]
+    assert denied.status_code == 403 and "审核者" in denied.json()["detail"]
     login(client, "review")
     assert client.post(f"{detail_url}/reviews", json=review).status_code == 201
     detail = client.get(detail_url).json()
@@ -92,18 +92,18 @@ def test_pull_request_freezes_merge_base_files_and_review(client, repository):
     assert item["base_tip_sha"] == target_tip
     assert item["latest_verdict"] == "approved"
     reviewer_pr = client.post(url, json=payload | {"head_ref": head})
-    assert reviewer_pr.status_code == 201
-    assert reviewer_pr.json()["created_by"] == 2
+    assert reviewer_pr.status_code == 403
 
 
 def test_pull_request_allows_single_member_review_and_validates_git_refs(client, repository, admin):
     repo, base, head = repository
-    project = create_project(client, repository, reviewer_id=None)
+    login(client, "other")
+    project = client.post("/api/projects", json={"name": "Solo", "repository_path": str(repo)}).json()
     url = f"/api/projects/{project['id']}/analyses"
     payload = {"task_type": "pull_request", "title": "Update", "base_ref": base, "head_ref": head}
     response = client.post(url, json=payload)
     assert response.status_code == 201
-    review = {"verdict": "approved", "comment": "Checked the change"}
+    review = {"verdict": "approved", "comment": "Checked the change", "test_notes": "Static review only"}
     assert client.post(f"{url}/{response.json()['id']}/reviews", json=review).status_code == 201
     assert client.get(url).json()[0]["latest_verdict"] == "approved"
     login(client, admin)
