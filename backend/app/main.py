@@ -40,13 +40,13 @@ class Credentials(BaseModel):
 
 
 class UserCreate(Credentials):
-    password: str = Field(min_length=8, max_length=256)
+    password: str = Field(min_length=6, max_length=256)
     role: Literal["user", "admin"]
 
 
 class UserUpdate(BaseModel):
     role: Literal["admin", "user", "developer", "reviewer"] | None = None
-    password: str | None = Field(default=None, min_length=8, max_length=256)
+    password: str | None = Field(default=None, min_length=6, max_length=256)
 
 
 class UserSelection(BaseModel):
@@ -58,9 +58,10 @@ class MemberInput(UserSelection):
 
 
 class ProjectInput(BaseModel):
-    name: str = Field(min_length=1, max_length=100)
+    name: str = Field(default="", max_length=100)
     description: str = Field(default="", max_length=2000)
-    repository_path: str = Field(min_length=1, max_length=1000)
+    repository_path: str = Field(default="", max_length=1000)
+    remote_url: str = Field(default="", max_length=1000)
     owner_id: int | None = None
     reviewer_id: int | None = None
 
@@ -730,8 +731,6 @@ def create_app(settings=None):
         if (server_mode and user.role != "admin") or (not server_mode and user.role == "reviewer"):
             raise HTTPException(403, "只有系统管理员可以分配服务器仓库。" if server_mode
                                 else "此账号无权接入本地仓库。")
-        if not data.name.strip():
-            raise HTTPException(422, "项目名称不能为空。")
         owner_id = user.id
         if server_mode:
             owner = db.get(User, data.owner_id) if data.owner_id is not None else None
@@ -739,7 +738,25 @@ def create_app(settings=None):
                 raise HTTPException(422, "请选择有效的项目开发者。")
             owner_id = owner.id
         validate_reviewer(db, data.reviewer_id)
-        path = git.repository_path(data.repository_path, settings.repository_roots)
+
+        name = data.name.strip()
+        remote_url = data.remote_url.strip()
+        repo_path_input = data.repository_path.strip()
+        if not remote_url and git.looks_like_remote_url(repo_path_input):
+            remote_url = repo_path_input
+        if remote_url:
+            if not settings.repository_roots:
+                raise HTTPException(400, "未配置允许的仓库根目录，无法克隆远端仓库。")
+            _, inferred_slug = git.normalize_remote_url(remote_url)
+            name = name or inferred_slug
+            path = git.clone_repository(remote_url, settings.repository_roots[0], preferred_name=name)
+        else:
+            if not name:
+                raise HTTPException(422, "项目名称不能为空。")
+            if not repo_path_input:
+                raise HTTPException(422, "仓库路径不能为空。")
+            path = git.repository_path(repo_path_input, settings.repository_roots)
+
         if server_mode:
             common_dir = git.common_git_directory(path)
             # The lock covers both the lookup and insert, including requests served by other processes.
@@ -756,7 +773,7 @@ def create_app(settings=None):
                         continue
                     if git.same_directory(registered_git_dir, common_dir):
                         raise HTTPException(409, "此工作副本与已分配的项目共享 Git 元数据，请使用独立的仓库副本。")
-        project = Project(name=data.name.strip(), description=data.description.strip(),
+        project = Project(name=name, description=data.description.strip(),
                           repository_path=str(path), owner_id=owner_id, reviewer_id=data.reviewer_id,
                           created_at=timestamp())
         db.add(project)
@@ -847,8 +864,6 @@ def create_app(settings=None):
 
     @app.post("/api/projects/{project_id}/git/fetch")
     def fetch_git_origin(_=Depends(project_analyzer), path=Depends(project_repository)):
-        if not server_mode:
-            raise HTTPException(403, "同步远端分支仅在服务器模式可用。")
         return git.fetch_origin(path)
 
     @app.post("/api/projects/{project_id}/git/stage")

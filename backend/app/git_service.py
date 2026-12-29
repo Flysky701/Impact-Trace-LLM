@@ -1,17 +1,22 @@
 import difflib
 import os
 import re
+import shutil
+import stat
 import subprocess
 import threading
 from functools import wraps
 from pathlib import Path
 from tempfile import gettempdir
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 MAX_SOURCE_BYTES = 1024 * 1024
 MAX_PDF_BYTES = 16 * 1024 * 1024
 MAX_PR_DIFF_CHARS = 20000
 _DIFF_FLAGS = ("--no-ext-diff", "--no-textconv")
+_SCP_REMOTE = re.compile(r"([A-Za-z0-9_][A-Za-z0-9_.-]*)@([^@/:]+):(.+)")
+_WEB_ROUTES = {"tree", "blob", "commits", "commit", "pull", "issues", "releases"}
 _write_locks = {}
 _locks_guard = threading.Lock()
 
@@ -31,18 +36,28 @@ class RepositoryError(ValueError):
     pass
 
 
-def git(path, *args, check=True, timeout=15, noninteractive=False):
+def _run_git(*args, timeout, noninteractive):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
     process_options = {}
     if noninteractive:
         env["SSH_ASKPASS_REQUIRE"] = "never"
         process_options.update(stdin=subprocess.DEVNULL, start_new_session=os.name != "nt")
+    return subprocess.run(
+        ["git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false", *args],
+        capture_output=True, timeout=timeout, env=env, check=False, **process_options,
+    )
+
+
+def _disabled_hooks():
+    # An absolute, nonexistent path overrides local hooksPath on Git for Windows too.
+    path = Path(gettempdir()) / f"impact-no-hooks-{uuid4().hex}"
+    return f"core.hooksPath={path.as_posix()}"
+
+
+def git(path, *args, check=True, timeout=15, noninteractive=False):
     try:
-        result = subprocess.run(
-            ["git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "-C", str(path), *args],
-            capture_output=True, timeout=timeout, env=env, check=False, **process_options,
-        )
+        result = _run_git("-C", str(path), *args, timeout=timeout, noninteractive=noninteractive)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RepositoryError("Git 不可用或读取超时，请检查本机环境。") from exc
     if check and result.returncode:
@@ -72,6 +87,128 @@ def repository_path(value, roots):
         raise RepositoryError("请填写 Git 仓库根目录。")
     resolve_revision(path, "HEAD")
     return path
+
+
+verify_repository = repository_path
+
+
+def looks_like_remote_url(value: str) -> bool:
+    value = value.strip()
+    return value.lower().startswith(("https://", "http://", "ssh://", "git://", "file://")) or bool(
+        _SCP_REMOTE.fullmatch(value)
+    )
+
+
+def _safe_slug(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip(".-")[:100].rstrip(".-")
+
+
+def normalize_remote_url(raw: str) -> tuple[str, str]:
+    if not raw or raw.startswith("-") or re.search(r"[\s\x00-\x1f\x7f]", raw):
+        raise RepositoryError("远端仓库地址不能为空、以短横线开头或包含空白及控制字符。")
+
+    web = False
+    if match := _SCP_REMOTE.fullmatch(raw):
+        user, host, path = match.groups()
+        prefix = f"{user}@{host}:"
+    else:
+        try:
+            url = urlsplit(raw)
+            port = url.port
+        except ValueError as exc:
+            raise RepositoryError("远端仓库的主机或端口无效。") from exc
+        if url.scheme not in ("https", "http", "ssh"):
+            raise RepositoryError("仅支持 HTTPS、HTTP、SSH 或 user@host:path 格式的远端仓库地址。")
+        if port == 0 or url.netloc.endswith(":"):
+            raise RepositoryError("远端仓库的端口无效。")
+        if url.password is not None or (
+            url.username is not None and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", url.username)
+        ):
+            raise RepositoryError("远端仓库地址包含无效的用户名或密码。")
+        web = url.scheme in ("https", "http")
+        host = url.hostname or ""
+        path = url.path.removeprefix("/")
+        prefix = f"{url.scheme}://{url.netloc}/"
+
+    if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", label) for label in host.split(".")):
+        raise RepositoryError("远端仓库的主机名无效。")
+    parts = path.rstrip("/").split("/")
+    # GitLab uses /-/ to separate the repository path from its web routes.
+    if web and "-" in parts[2:-1]:
+        separator = parts.index("-", 2)
+        if parts[separator + 1] in _WEB_ROUTES:
+            parts.pop(separator)
+    if any(p in (".", "..") or p.startswith("-") or not re.fullmatch(r"[\w.+~-]+", p) for p in parts):
+        raise RepositoryError("远端仓库路径为空或包含非法路径段。")
+    if web:
+        for i in range(2, len(parts)):
+            if parts[i] in _WEB_ROUTES:
+                parts = parts[:i]
+                break
+        if host in ("github.com", "gitlab.com", "gitee.com", "bitbucket.org"):
+            if len(parts) < 2:
+                raise RepositoryError("请提供包含项目所有者和仓库名的完整地址。")
+            if not parts[-1].endswith(".git"):
+                parts[-1] += ".git"
+
+    slug = _safe_slug(parts[-1].removesuffix(".git"))
+    if not slug:
+        raise RepositoryError("无法从远端地址提取有效的仓库名称。")
+    return prefix + "/".join(parts), slug
+
+
+def _reserve_clone_directory(root: Path, slug: str) -> Path:
+    clones = (root / "clones").resolve()
+    if root not in clones.parents:
+        raise RepositoryError("克隆目录不在允许的仓库根目录内。")
+    clones.mkdir(parents=True, exist_ok=True)
+    # Reserve an empty directory atomically, so concurrent clones never share cleanup.
+    for n in range(1, 1001):
+        target = clones / (slug if n == 1 else f"{slug}-{n}")
+        try:
+            target.mkdir()
+            return target
+        except FileExistsError:
+            continue
+    target = clones / f"{slug}-{uuid4().hex[:10]}"
+    target.mkdir()
+    return target
+
+
+def _remove_readonly(operation, path, error):
+    if not isinstance(error, PermissionError):
+        raise error
+    os.chmod(path, stat.S_IWRITE)
+    operation(path)
+
+
+def clone_repository(remote_url: str, destination_root: Path, preferred_name: str = "", *, timeout: int = 180) -> Path:
+    normalized_url, repo_slug = normalize_remote_url(remote_url)
+    try:
+        root = Path(destination_root).expanduser().resolve()
+        target = _reserve_clone_directory(root, _safe_slug(preferred_name) or repo_slug)
+    except OSError as exc:
+        raise RepositoryError("无法创建克隆目录，请检查仓库根目录和写入权限。") from exc
+    try:
+        result = _run_git(
+            "-c", _disabled_hooks(), "-c", "credential.interactive=false",
+            "clone", "--no-recurse-submodules", "--end-of-options", normalized_url, str(target),
+            timeout=timeout, noninteractive=True,
+        )
+        if result.returncode:
+            raise subprocess.CalledProcessError(result.returncode, "git clone")
+        return verify_repository(target, (root,))
+    except (OSError, subprocess.SubprocessError, RepositoryError) as exc:
+        try:
+            if target.exists():
+                shutil.rmtree(target, onexc=_remove_readonly)
+        except OSError as cleanup_error:
+            raise RepositoryError("克隆失败且无法清理残留目录，请检查目录的写入权限。") from cleanup_error
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise RepositoryError(f"克隆远端仓库超时（{timeout} 秒），请检查网络后重试。") from exc
+        if isinstance(exc, RepositoryError):
+            raise RepositoryError("克隆后的仓库校验失败，请检查仓库地址、默认分支和访问权限。") from exc
+        raise RepositoryError("Git 克隆失败，请检查网络、仓库地址或访问权限。") from exc
 
 
 def common_git_directory(path: Path) -> Path:
@@ -176,13 +313,13 @@ def has_origin(path) -> bool:
 @_repository_write
 def fetch_origin(path):
     if not has_origin(path):
-        raise RepositoryError("仓库尚未配置 origin，请联系管理员配置服务器工作副本。")
+        raise RepositoryError("仓库尚未配置 origin，请先配置远端仓库。")
     result = git(path, "-c", "credential.interactive=false", "fetch", "--no-tags", "--no-prune-tags",
                  "--no-recurse-submodules", "--no-auto-maintenance", "--no-write-fetch-head", "--prune",
                  "--refmap=", "origin", "+refs/heads/*:refs/remotes/origin/*", check=False,
                  timeout=120, noninteractive=True)
     if result.returncode:
-        raise RepositoryError("无法同步 origin，请检查服务器仓库的远端配置和访问权限。")
+        raise RepositoryError("无法同步 origin，请检查仓库的远端配置和访问权限。")
     return refs(path)
 
 
@@ -471,9 +608,7 @@ def create_commit(path, message: str, *, identity: tuple[str, str] | None = None
         name, email = identity
         for role in ("author", "committer"):
             config.extend(("-c", f"{role}.name={name}", "-c", f"{role}.email={email}"))
-    # An absolute, nonexistent path overrides local hooksPath on Git for Windows too.
-    disabled_hooks = Path(gettempdir()) / f"impact-no-hooks-{uuid4().hex}"
-    git(path, *config, "-c", f"core.hooksPath={disabled_hooks.as_posix()}", "commit", "-m", msg)
+    git(path, *config, "-c", _disabled_hooks(), "commit", "-m", msg)
     return commit_detail(path, "HEAD")
 
 
