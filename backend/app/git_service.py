@@ -2,11 +2,29 @@ import difflib
 import os
 import re
 import subprocess
+import threading
+from functools import wraps
 from pathlib import Path
+from tempfile import gettempdir
+from uuid import uuid4
 
 MAX_SOURCE_BYTES = 1024 * 1024
 MAX_PDF_BYTES = 16 * 1024 * 1024
 MAX_PR_DIFF_CHARS = 20000
+_DIFF_FLAGS = ("--no-ext-diff", "--no-textconv")
+_write_locks = {}
+_locks_guard = threading.Lock()
+
+
+def _repository_write(operation):
+    @wraps(operation)
+    def locked(path, *args, **kwargs):
+        key = os.path.normcase(str(Path(path).resolve()))
+        with _locks_guard:
+            lock = _write_locks.setdefault(key, threading.RLock())
+        with lock:
+            return operation(path, *args, **kwargs)
+    return locked
 
 
 class RepositoryError(ValueError):
@@ -83,6 +101,7 @@ def resolve_revision(path, revision):
     return git(path, "rev-parse", "--verify", "--end-of-options", revision + "^{commit}").decode().strip()
 
 
+@_repository_write
 def create_branch(path, name):
     name = name.strip()
     if (not re.fullmatch(r"[\w./-]{1,200}", name) or name.startswith("-")
@@ -154,6 +173,7 @@ def has_origin(path) -> bool:
     return git(path, "remote", "get-url", "origin", check=False).returncode == 0
 
 
+@_repository_write
 def fetch_origin(path):
     if not has_origin(path):
         raise RepositoryError("仓库尚未配置 origin，请联系管理员配置服务器工作副本。")
@@ -185,16 +205,16 @@ def history(path, revision="HEAD", offset=0, limit=20):
 def commit_detail(path, revision: str):
     sha = resolve_revision(path, revision)
     meta = git(
-        path, "show", "-s", "--format=%H%x00%h%x00%an%x00%ae%x00%ci%x00%P%x00%s%x00%b", sha,
+        path, "show", *_DIFF_FLAGS, "-s", "--format=%H%x00%h%x00%an%x00%ae%x00%ci%x00%P%x00%s%x00%b", sha,
     ).decode("utf-8", errors="replace")
     full, short, author, email, date, parents_str, subject, body = (meta.split("\0", 7) + [""] * 8)[:8]
     parents = [p for p in parents_str.split() if p]
 
     numstat_raw = git(
-        path, "diff-tree", "--root", "--no-commit-id", "--numstat", "-r", "-M", sha,
+        path, "diff-tree", *_DIFF_FLAGS, "--root", "--no-commit-id", "--numstat", "-r", "-M", sha,
     ).decode("utf-8", errors="replace")
     status_raw = git(
-        path, "diff-tree", "--root", "--no-commit-id", "--name-status", "-r", "-M", sha,
+        path, "diff-tree", *_DIFF_FLAGS, "--root", "--no-commit-id", "--name-status", "-r", "-M", sha,
     ).decode("utf-8", errors="replace")
 
     status_map = {}
@@ -206,7 +226,7 @@ def commit_detail(path, revision: str):
             status_map[file_path] = {"A": "added", "D": "deleted", "R": "renamed"}.get(code, "modified")
 
     patch_raw = git(
-        path, "show", "--format=", "--unified=3", "-M", sha,
+        path, "show", *_DIFF_FLAGS, "--format=", "--unified=3", "-M", sha,
     ).decode("utf-8", errors="replace")
     patches_by_file = _split_git_patches(patch_raw)
 
@@ -275,7 +295,7 @@ def pull_request_revisions(path, base_ref: str, head_ref: str) -> tuple[str, str
 
 
 def pull_request_files(path, base_sha: str, head_sha: str) -> list[dict]:
-    diff_args = ("--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+    diff_args = ("--no-color", *_DIFF_FLAGS, "--ignore-submodules=none",
                  "--submodule=short", "--find-renames", "-l0")
     changes = iter(git(path, "diff", *diff_args, "--name-status", "-z", base_sha, head_sha, "--")
                    .decode("utf-8", errors="replace").split("\0"))
@@ -361,7 +381,7 @@ def worktree_diff(path, filename: str, staged: bool = False) -> dict:
     clean = _validate_relpath(filename)
     root = Path(path).resolve()
     pathspec = f":(literal){clean}"
-    options = ("--no-ext-diff", "--no-textconv", "--unified=3", "--", pathspec)
+    options = (*_DIFF_FLAGS, "--unified=3", "--", pathspec)
     if staged:
         out = git(path, "diff", "--cached", *options).decode("utf-8", errors="replace")
         return {"path": clean, "staged": True, "diff": out[:20000]}
@@ -389,6 +409,7 @@ def worktree_diff(path, filename: str, staged: bool = False) -> dict:
     return {"path": clean, "staged": False, "diff": ""}
 
 
+@_repository_write
 def stage_files(path, files: list[str] | None = None, all_changes: bool = False):
     if all_changes:
         git(path, "add", "-A")
@@ -400,6 +421,7 @@ def stage_files(path, files: list[str] | None = None, all_changes: bool = False)
     return worktree_status(path)
 
 
+@_repository_write
 def unstage_files(path, files: list[str] | None = None, all_changes: bool = False):
     if all_changes:
         git(path, "reset", "-q", "HEAD")
@@ -411,11 +433,12 @@ def unstage_files(path, files: list[str] | None = None, all_changes: bool = Fals
     return worktree_status(path)
 
 
+@_repository_write
 def create_commit(path, message: str, *, identity: tuple[str, str] | None = None):
     msg = (message or "").strip()
     if not msg:
         raise RepositoryError("请填写提交说明（Commit Message）。")
-    has_staged = git(path, "diff", "--cached", "--quiet", check=False)
+    has_staged = git(path, "diff", *_DIFF_FLAGS, "--cached", "--quiet", check=False)
     if has_staged.returncode == 0:
         raise RepositoryError("暂存区为空，请先暂存（Stage）要提交的文件。")
     config = []
@@ -423,7 +446,9 @@ def create_commit(path, message: str, *, identity: tuple[str, str] | None = None
         name, email = identity
         for role in ("author", "committer"):
             config.extend(("-c", f"{role}.name={name}", "-c", f"{role}.email={email}"))
-    git(path, *config, "commit", "-m", msg)
+    # An absolute, nonexistent path overrides local hooksPath on Git for Windows too.
+    disabled_hooks = Path(gettempdir()) / f"impact-no-hooks-{uuid4().hex}"
+    git(path, *config, "-c", f"core.hooksPath={disabled_hooks.as_posix()}", "commit", "-m", msg)
     return commit_detail(path, "HEAD")
 
 

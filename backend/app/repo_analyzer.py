@@ -194,9 +194,9 @@ def detect_repo_profile(repo: Path, revision: str = "HEAD") -> tuple[str, dict]:
 
     kt_files = sorted(n for n in names if n.endswith(".kt"))
     py_files = [n for n in names if n.endswith(".py")]
-    if kt_files and len(kt_files) >= len(py_files):
+    build_files = sorted(n for n in names if n.rsplit("/", 1)[-1] in code_graph.BUILD_FILES)
+    if (kt_files or build_files) and len(kt_files) >= len(py_files):
         roots_map = {}
-        build_files = sorted(n for n in names if n.rsplit("/", 1)[-1] in ("build.gradle.kts", "build.gradle"))
         for p in kt_files:
             source = re.match(r"^(?:(.*?)/)?src/(main|test)/(?:kotlin|java)/", p)
             if source:
@@ -223,7 +223,7 @@ def load_snapshot(repo: Path, revision: str = "HEAD") -> tuple[str, dict, dict]:
 
 
 def _snapshot_for_profile(repo, revision, lang, profile):
-    if lang == "kotlin" and profile.get("sourceRoots"):
+    if lang == "kotlin":
         snap = code_graph.snapshot(repo, revision, profile)
         sources = snap.get("_sources", {})
         # Enrich top orchestrator functions with parsed statement flows so storylines work out-of-the-box!
@@ -242,7 +242,6 @@ def _snapshot_for_profile(repo, revision, lang, profile):
                 for s in f["symbols"]:
                     if s["id"] in flow_map:
                         s["flow"] = flow_map[s["id"]]
-        code_graph.connect(snap)
         production = [f for f in snap["files"] if not f["test"]]
         snap["metrics"] = {
             "files": len(production),
@@ -485,51 +484,262 @@ def _unified_hunk(old_text: str, new_text: str, path: str, max_lines: int = 80) 
     return "\n".join(diff_lines)
 
 
-def _candidate_callers(snapshots, symbols, changed_ids, *, revision=None):
-    reverse_calls = defaultdict(set)
-    for snap in snapshots:
-        for f in snap["files"]:
-            for s in f["symbols"]:
-                if s["kind"] == "function":
-                    for c in s["calls"]:
-                        for target in c.get("targets", []):
-                            if target != s["id"]:
-                                reverse_calls[target].add(s["id"])
+def _control_flow(symbol, revision, sha):
+    """Connect parsed statement blocks, delaying joins until their successor is known."""
+    nodes, edges, collapsed = [], [], []
+    graph = {"revision": revision, "sha": sha, "nodes": nodes, "edges": edges, "collapsedComplexSyntax": collapsed}
+    if not symbol:
+        return graph
+    default = "deleted" if revision == "base" else "added"
 
-    visited = set(changed_ids)
-    queue = deque((cid, 0, [symbols[cid]["qualified"]]) for cid in sorted(changed_ids) if cid in symbols)
-    impacts = []
-    while queue and len(impacts) < 25:
-        current, depth, chain = queue.popleft()
-        if depth >= 3:
-            continue
-        for caller_id in sorted(reverse_calls.get(current, ())):
-            caller = symbols.get(caller_id)
-            if not caller or caller_id in visited:
+    def node(kind, label, line, end):
+        nid = f"{revision}-n{len(nodes)}"
+        nodes.append({"id": nid, "label": label, "kind": kind, "line": line, "endLine": end,
+                      "status": default, "matchedId": None, "matchStatus": "unmatched"})
+        if revision == "base":
+            nodes[-1]["addedAfterNotes"] = []
+        return nid
+
+    def connect(incoming, target, fallback=""):
+        for source, label, condition in incoming:
+            edges.append({"id": f"{revision}-e{len(edges)}", "from": source, "to": target,
+                          "label": label or fallback, "condition": condition, "status": default})
+
+    def block(items, incoming, jumps):
+        for item in items:
+            if item.get("evaluate"):
+                incoming = block(item["evaluate"], incoming, jumps)
+            if not incoming:
+                break
+            kind = item["kind"]
+            jump = item.get("jump", "")
+            label = item["label"]
+            if item.get("collapsed"):
+                note = f"第 {item['line']} 行已折叠 {item['collapsed']}"
+                if note not in collapsed:
+                    collapsed.append(note)
+                if kind == "choice":
+                    label = code_graph.compact(item["code"])[:150]
+            cfg_kind = {"if": "branch", "loop": "loop", "try": "try",
+                        "exit": "action" if jump in ("break", "continue") else "return"}.get(
+                kind, item.get("cfgKind", "action"))
+            current = node(cfg_kind, label, item["line"], item["end"])
+            if not item.get("postTest"):
+                connect(incoming, current)
+            if kind == "if":
+                yes, no = item["branches"]
+                incoming = (block(yes["items"], [(current, "True", label)], jumps)
+                            + block(no["items"], [(current, "False", label)], jumps))
+            elif kind == "loop":
+                local = defaultdict(list)
+                body_start = len(nodes)
+                start = incoming if item.get("postTest") else [(current, "loop", label)]
+                tail = block(item["children"], start, local)
+                if item.get("postTest"):
+                    connect([(current, "loop", label)], nodes[body_start]["id"] if item["children"] else current)
+                connect(tail, current, "back")
+                connect(local.pop("continue", []), current, "continue")
+                incoming = block(item.get("otherwise", []), [(current, "next", label)], jumps)
+                incoming.extend(local.pop("break", []))
+                for reason, pending in local.items():
+                    jumps[reason].extend(pending)
+            elif kind == "try":
+                local = defaultdict(list)
+                normal, *alternatives = item["branches"]
+                incoming = block(normal["items"], [(current, "normal", "")], local)
+                incoming = block(item.get("otherwise", []), incoming, local)
+                cleanup = []
+                for branch in alternatives:
+                    if branch["label"].startswith("finally"):
+                        cleanup = branch["items"]
+                    else:
+                        incoming.extend(block(branch["items"], [(current, "except", branch["label"])], local))
+                # Separate cleanup continuations: a pending return cannot fall
+                # through into the normal statement after the try.
+                def finish(pending):
+                    if not cleanup or not pending:
+                        return pending
+                    return block(cleanup, [(src, "finally", cond or tag) for src, tag, cond in pending], jumps)
+
+                incoming = finish(incoming)
+                for reason, pending in local.items():
+                    jumps[reason].extend(finish(pending))
+            elif kind == "exit":
+                jumps[jump].append((current, jump, ""))
+                incoming = []
+            else:
+                incoming = [(current, "", "")]
+        return incoming
+
+    start = node("entry", symbol["signature"], symbol["line"], symbol.get("definitionLine", symbol["line"]))
+    jumps = defaultdict(list)
+    pending = block(symbol.get("flow", []), [(start, "", "")], jumps)
+    end = node("exit", "退出", symbol["end"], symbol["end"])
+    connect(pending, end)
+    for reason, exits in jumps.items():
+        connect(exits, end, reason)
+    return graph
+
+
+def _align_nodes(base, head, file_diff):
+    """Match unique content first, then replacements between the same anchors."""
+    old, new = base["nodes"], head["nodes"]
+    if not old or not new:
+        return 0
+
+    def edited(n, side):
+        # Only a control header owns its condition. Edits inside a branch belong
+        # to its child nodes. Line shifts by themselves do not change a step.
+        if n["kind"] == "exit":
+            return False
+        end = n["line"] if n["kind"] in {"loop", "branch", "try"} else n["endLine"]
+        return any(lo <= end and hi >= n["line"] for lo, hi in file_diff.get(side, ()))
+
+    def groups(nodes, structural):
+        grouped = defaultdict(list)
+        previous = ""
+        for n in nodes:
+            if n["matchedId"]:
+                previous = n["id"] if nodes is old else n["matchedId"]
+            elif n["matchStatus"] == "unmatched":
+                label = code_graph.compact(n["label"])
+                if structural:
+                    # A different callee is an insertion/deletion, not an argument edit.
+                    shape = label.partition("(")[0] if n["kind"] == "call" else ""
+                    key = (previous, n["kind"], shape)
+                else:
+                    key = (n["kind"], label)
+                grouped[key].append(n)
+        return grouped
+
+    for structural in (False, True):
+        left, right = groups(old, structural), groups(new, structural)
+        for key in left.keys() & right.keys():
+            if len(left[key]) == len(right[key]) == 1:
+                a, b = left[key][0], right[key][0]
+                changed = a["label"] != b["label"] or edited(a, "before") or edited(b, "after")
+                status = "modified" if changed else "unchanged"
+                a.update(status=status, matchedId=b["id"], matchStatus="exact")
+                b.update(status=status, matchedId=a["id"], matchStatus="exact")
+            else:
+                for n in left[key] + right[key]:
+                    n.update(matchStatus="ambiguous", status="modified")
+
+    by_id = {n["id"]: n for n in old}
+    anchor = old[0]
+    for n in new:
+        if n["matchedId"]:
+            anchor = by_id[n["matchedId"]]
+        elif n["status"] == "added":
+            anchor["addedAfterNotes"].append(f"新增第 {n['line']} 行 · {n['label']}")
+    return sum(n["matchStatus"] == "ambiguous" for n in old + new)
+
+
+def _flow_graph(before, after, base_sha, head_sha, file_diff):
+    base = _control_flow(before, "base", base_sha)
+    head = _control_flow(after, "head", head_sha)
+    ambiguous = _align_nodes(base, head, file_diff)
+    mapping = {n["id"]: n["matchedId"] for n in base["nodes"]}
+    targets = defaultdict(list)
+    for edge in head["edges"]:
+        targets[edge["from"], edge["to"]].append(edge)
+    # Reserve exact matches before pairing parallel edges with edited conditions.
+    for exact in (True, False):
+        for edge in base["edges"]:
+            if edge["status"] != "deleted":
                 continue
-            visited.add(caller_id)
-            next_chain = [*chain, caller["qualified"]]
-            queue.append((caller_id, depth + 1, next_chain))
+            candidates = targets.get((mapping[edge["from"]], mapping[edge["to"]]), [])
+            for other in candidates:
+                if exact and (edge["label"], edge["condition"]) != (other["label"], other["condition"]):
+                    continue
+                edge["status"] = other["status"] = "unchanged" if exact else "modified"
+                candidates.remove(other)
+                break
+    return {"base": base, "head": head, "ambiguousCount": ambiguous,
+            "hasEdgeChanges": any(e["status"] != "unchanged" for g in (base, head) for e in g["edges"])}
+
+
+MAX_DEPTH = 3
+MAX_IMPACTS = 25
+
+
+def _candidate_callers(symbols, changed_ids, revision, reasons):
+    """Run one breadth-first traversal within a single revision."""
+    reverse_calls = defaultdict(set)
+    for sid, symbol in symbols.items():
+        for call in symbol["calls"]:
+            for target in call.get("targets", []):
+                if target != sid:
+                    reverse_calls[target].add(sid)
+
+    # A root can be reached from a different root. Only the first (shortest)
+    # path to each caller is reported, independently of traversal bookkeeping.
+    queue = deque((sid,) for sid in sorted(changed_ids))
+    visited = set()
+    impacts = {}
+    while queue:
+        chain = queue.popleft()
+        current, depth = chain[-1], len(chain)
+        for caller_id in sorted(reverse_calls.get(current, ())):
+            key = (chain[0], caller_id)
+            if caller_id in chain or key in visited:
+                continue
+            caller = symbols[caller_id]
             if caller.get("test"):
                 continue
+            if depth > MAX_DEPTH:
+                if caller_id not in impacts:
+                    reasons.add(f"反向调用链超过 {MAX_DEPTH} 层深度上限")
+                continue
+            visited.add(key)
+            next_chain = (*chain, caller_id)
+            queue.append(next_chain)
+            if caller_id in impacts:
+                continue
+            if len(impacts) == MAX_IMPACTS:
+                reasons.add(f"影响项超过 {MAX_IMPACTS} 条数量上限")
+                return list(impacts.values())
             topic = _split_words(caller["qualified"])
-            anchor = {"path": caller["path"], "line": caller["line"], "end": caller["end"], "label": caller["qualified"]}
-            if revision:
-                anchor["revision"] = revision
-            impacts.append({
+            impacts[caller_id] = {
                 "id": caller_id,
                 "plainName": f"「{topic}」环节" if topic != "核心步骤" else caller["qualified"],
                 "symbolName": caller["qualified"],
                 "moduleId": caller["module"],
-                "distance": depth + 1,
-                "alsoChanged": False,
-                "chain": " → ".join(next_chain),
-                "reason": f"{'直接' if depth == 0 else f'经 {depth + 1} 层间接'}调用了本次被修改的逻辑，需确认入参假设与返回值处理仍然兼容。",
-                "anchor": anchor,
+                "distance": depth,
+                "alsoChanged": caller_id in changed_ids,
+                "chain": " → ".join(symbols[sid]["qualified"] for sid in next_chain),
+                "reason": f"{'直接' if depth == 1 else f'经 {depth} 层间接'}调用了本次被修改的逻辑，需确认入参假设与返回值处理仍然兼容。",
+                "revision": revision,
+                "anchor": {"path": caller["path"], "line": caller["line"], "end": caller["end"],
+                           "label": caller["qualified"], "revision": revision},
+            }
+    return list(impacts.values())
+
+
+def _impact_radius(old_syms, new_syms, changed_pairs):
+    reasons = set()
+    aliases = {old["id"]: new["id"] for old, new, _ in changed_pairs if old and new}
+    impacts, tests = {}, {}
+    for revision, symbols, index in (("head", new_syms, 1), ("base", old_syms, 0)):
+        changed = {pair[index]["id"] for pair in changed_pairs if pair[index]}
+        for item in _candidate_callers(symbols, changed, revision, reasons):
+            key = aliases.get(item["id"], item["id"]) if revision == "base" else item["id"]
+            if key not in impacts or item["distance"] < impacts[key]["distance"]:
+                impacts[key] = item
+        for sid, s in symbols.items():
+            if not s.get("test"):
+                continue
+            if sid not in changed and not any(t in changed for c in s["calls"] for t in c.get("targets", [])):
+                continue
+            key = aliases.get(sid, sid) if revision == "base" else sid
+            tests.setdefault(key, {
+                "symbolName": s["qualified"], "path": s["path"], "line": s["line"], "revision": revision,
+                "source": "changed_test" if sid in changed else "static_call", "status": "not_run",
             })
-            if len(impacts) == 25:
-                break
-    return impacts
+    if len(impacts) > MAX_IMPACTS:
+        reasons.add(f"影响项超过 {MAX_IMPACTS} 条数量上限")
+    ordered = sorted(impacts.values(), key=lambda c: (c["distance"], c["revision"] != "head", c["chain"], c["id"]))
+    return ordered[:MAX_IMPACTS], list(tests.values()), "；".join(sorted(reasons))
 
 
 def _architecture_impact(profile, before_snap, after_snap, files, callers):
@@ -571,7 +781,8 @@ def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
         old_sources = before_snap.pop("_sources")
         new_sources = after_snap.pop("_sources")
         changes = []
-        for p in sorted(set(old_sources) | set(new_sources)):
+        skipped = {item["path"] for snap in (before_snap, after_snap) for item in snap["skippedFiles"]}
+        for p in sorted((set(old_sources) | set(new_sources)) - skipped):
             old_t, new_t = old_sources.get(p, ""), new_sources.get(p, "")
             if old_t.splitlines() == new_t.splitlines():
                 continue
@@ -590,6 +801,9 @@ def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
             for f in snap["files"]:
                 f["status"] = changed_map.get(f["path"], {}).get("status", "unchanged")
                 for s in f["symbols"]:
+                    if f["path"] in skipped:
+                        s["status"] = "unchanged"
+                        continue
                     other = other_syms.get(s["id"])
                     s["status"] = ("deleted" if side == "before" else "added") if other is None else (
                         "modified" if other["fingerprint"] != s["fingerprint"] else "unchanged"
@@ -598,13 +812,17 @@ def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
     old_syms = {s["id"]: s for f in before_snap["files"] for s in f["symbols"] if s["kind"] == "function"}
     new_syms = {s["id"]: s for f in after_snap["files"] for s in f["symbols"] if s["kind"] == "function"}
     # Match renamed/signature-tweaked functions in same file by qualified name fallback.
-    old_by_qual = {(s["path"], s["qualified"]): s for s in old_syms.values()}
+    old_by_qual = defaultdict(list)
+    for sid, s in old_syms.items():
+        if sid not in new_syms:
+            old_by_qual[(s["path"], s["qualified"])].append(s)
     changed_pairs = []
     seen_old = set()
     for sid, after_s in new_syms.items():
         if after_s["status"] == "unchanged":
             continue
-        before_s = old_syms.get(sid) or old_by_qual.get((after_s["path"], after_s["qualified"]))
+        candidates = old_by_qual.get((after_s["path"], after_s["qualified"]), [])
+        before_s = old_syms.get(sid) or (candidates.pop() if len(candidates) == 1 else None)
         if before_s:
             seen_old.add(before_s["id"])
         changed_pairs.append((before_s, after_s, "modified" if before_s else "added"))
@@ -615,7 +833,9 @@ def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
     # Plain-language Before vs After flow comparisons!
     change_by_path = {c["path"]: c for c in changes}
     flow_comparisons = []
-    for before_s, after_s, status in changed_pairs[:10]:
+    for before_s, after_s, status in changed_pairs:
+        if len(flow_comparisons) == 10:
+            break
         ref = after_s or before_s
         if ref.get("test"):
             continue
@@ -641,31 +861,10 @@ def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
             "path": ref["path"],
             "beforeSteps": b_steps,
             "afterSteps": a_steps,
+            "flowGraph": _flow_graph(before_s, after_s, before_snap["commit"], after_snap["revision"], file_diff),
         })
 
-    old_changed_ids = {before_s["id"] for before_s, _, _ in changed_pairs if before_s}
-    new_changed_ids = {after_s["id"] for _, after_s, _ in changed_pairs if after_s}
-    changed_ids = old_changed_ids | new_changed_ids
-    if pull_request_files is None:
-        impacts = _candidate_callers((after_snap, before_snap), {**old_syms, **new_syms}, changed_ids)
-    else:
-        impacts = _candidate_callers((after_snap,), new_syms, new_changed_ids)
-        previous = _candidate_callers((before_snap,), old_syms, old_changed_ids, revision="base")
-        head_ids = {caller["id"] for caller in impacts}
-        impacts = sorted(impacts + [c for c in previous if c["id"] not in head_ids],
-                         key=lambda c: c["distance"])[:25]
-
-    # Discover related existing test files/functions
-    related_tests = []
-    for f in after_snap["files"]:
-        if not f["test"]:
-            continue
-        for s in f["symbols"]:
-            if s["kind"] == "function" and (
-                s.get("status") != "unchanged"
-                or any(t in changed_ids for c in s["calls"] for t in c.get("targets", []))
-            ):
-                related_tests.append(f"{f['path']} :: {s['name']}（{'本次同步修改' if s.get('status') != 'unchanged' else '调用了变更逻辑'}）")
+    impacts, related_tests, truncation = _impact_radius(old_syms, new_syms, changed_pairs)
 
     file_changes = pull_request_files
     if file_changes is None:
@@ -705,16 +904,16 @@ def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
                 }
                 for fc in flow_comparisons[:3]
             ],
-            "testSuggestions": related_tests[:4] or ["建议针对下方列出的变更流程与直接受牵连的上游环节做一次冒烟验证。"],
+            "testSuggestions": ["建议针对下方列出的变更流程与直接受牵连的上游环节做一次冒烟验证。"],
         }
     if pull_request_files is not None:
         plain_summary["headline"] = f"本次 Pull Request 涉及 {len(file_changes)} 个文件，识别到 {len(flow_comparisons)} 处流程变更和 {len(impacts)} 处候选调用影响。"
         if not changes:
             plain_summary["beforeVsAfter"] = "文件差异以 Git 提交为准。静态分析未识别到受支持源码中的流程变化。"
             plain_summary["testSuggestions"] = ["请结合文件差异核对改动，并按实际用途验证。"]
-        for risk, comparison in zip(plain_summary["riskPoints"], flow_comparisons):
-            if comparison["status"] == "deleted":
-                risk["anchors"][0]["revision"] = "base"
+    for risk, comparison in zip(plain_summary["riskPoints"], flow_comparisons):
+        if comparison["status"] == "deleted":
+            risk["anchors"][0]["revision"] = "base"
 
     llm_status = "not_requested"
     valid_paths = set(old_sources) | set(new_sources)
@@ -724,25 +923,34 @@ def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
         if not llm_cfg or not llm_cfg.get("api_key"):
             llm_status = "not_configured"
         else:
-            change_pack = {
-                "repoName": repo_name,
-                "userPrompt": user_prompt,
-                "changedFiles": [{"path": c["path"], "status": c["status"], "additions": c["additions"], "deletions": c["deletions"], "diff": c["diff"][:1500]} for c in file_changes[:8]],
-                "changedFlows": [{"title": fc["plainTitle"], "symbol": fc["symbolName"], "path": fc["path"], "status": fc["status"]} for fc in flow_comparisons[:6]],
-                "impactedCallers": [{"symbol": im["symbolName"], "chain": im["chain"], "anchor": im["anchor"]} for im in impacts[:8]],
-                "existingTests": related_tests[:6],
-            }
             try:
-                plain_summary = llm_service.explain_change_with_llm(llm_cfg, change_pack, valid_paths)
+                change_pack = {
+                    "repoName": repo_name,
+                    "userPrompt": user_prompt,
+                    "changedFiles": [{"path": c["path"], "status": c["status"], "additions": c["additions"],
+                                      "deletions": c["deletions"], "diff": c["diff"][:1500]} for c in file_changes[:8]],
+                    "changedFlows": [{"title": fc["plainTitle"], "symbol": fc["symbolName"], "path": fc["path"],
+                                      "status": fc["status"]} for fc in flow_comparisons[:6]],
+                    "impactedCallers": [{"symbol": im["symbolName"], "chain": im["chain"], "anchor": im["anchor"]} for im in impacts[:8]],
+                    "existingTests": related_tests[:6],
+                }
+                counts = {p: len(src.splitlines()) for p, src in (old_sources | new_sources).items()}
+                explanation = llm_service.explain_change_with_llm(llm_cfg, change_pack, valid_paths, counts)
+                if not isinstance(explanation, dict) or not isinstance(explanation.get("headline"), str):
+                    raise llm_service.LLMError("模型返回的变更解读格式无效。")
+                plain_summary = {**plain_summary, **explanation}
                 llm_status = "generated"
-            except llm_service.LLMError as exc:
-                plain_summary["llmError"] = str(exc)
+            except Exception as exc:
+                # An optional provider or formatter must never discard the static analysis.
+                plain_summary["llmError"] = (str(exc) if isinstance(exc, llm_service.LLMError)
+                                             else "AI 解读处理失败，已保留静态分析结果。")
                 llm_status = "failed"
 
-    parse_gaps = after_snap["metrics"].get("parseErrorFiles", 0)
-    if pull_request_files is not None:
-        parse_gaps += before_snap["metrics"].get("parseErrorFiles", 0)
-    task_status = "partial" if (parse_gaps > 0 or llm_status == "failed") else "completed"
+    snapshots = (before_snap, after_snap)
+    errors = sorted({p for snap in snapshots for p in snap["parseErrorFilePaths"]})
+    skipped_files = sorted({(s["path"], s["reason"]) for snap in snapshots for s in snap["skippedFiles"]})
+    unresolved = [c for snap in snapshots for c in snap["unresolvedCalls"]]
+    task_status = "partial" if errors or skipped_files or truncation or llm_status == "failed" else "completed"
     return {
         "baseSha": before_snap["commit"],
         "headSha": "WORKTREE" if head_ref == "WORKTREE" else after_snap["commit"],
@@ -751,6 +959,7 @@ def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
         "status": task_status,
         "llmStatus": llm_status,
         "plainSummary": plain_summary,
+        "existingTests": related_tests,
         "flowComparisons": flow_comparisons,
         "impactRadius": impacts,
         "impactTopology": impact_topology(
@@ -763,7 +972,13 @@ def analyze_change(repo: Path, repo_name: str, base_ref: str, head_ref: str,
             "changedFileCount": len(file_changes) if pull_request_files is not None else len(changes),
             "changedFlowCount": len(flow_comparisons),
             "impactCount": len(impacts),
-            "parseErrorFiles": parse_gaps,
+            "parseErrorFiles": len(errors),
+            "parseErrorFilePaths": errors,
+            "skippedFiles": [{"path": path, "reason": reason} for path, reason in skipped_files],
+            "unresolvedCallCount": len(unresolved),
+            "unresolvedCalls": unresolved[:50],
+            "truncated": bool(truncation),
+            "truncationReason": truncation,
         },
     }
 

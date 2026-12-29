@@ -228,34 +228,60 @@ def _group_node(node_id, title, description, files):
 
 def _file_dependencies(snapshot, locations):
     symbols = {s["id"]: s for f in snapshot["files"] if f["path"] in locations for s in f["symbols"]}
-    evidence = set()
+    evidence = {}
     for edge in snapshot.get("importEdges", []):
-        evidence.add((edge["source"], edge["target"], edge["line"], "import"))
+        evidence[edge["source"], edge["target"], edge["line"], "import"] = f"导入 {edge['symbol']}"
     for symbol in symbols.values():
         for call in symbol["calls"]:
             for target in call.get("targets", []):
                 if target in symbols:
-                    evidence.add((symbol["path"], symbols[target]["path"], call["line"], "call"))
-    links = defaultdict(Counter)
-    for source, target, _, kind in evidence:
+                    evidence[symbol["path"], symbols[target]["path"], call["line"], "call"] = (
+                        f"{symbol['qualified']} 调用 {call['expression']}")
+    links = defaultdict(list)
+    for (source, target, line, kind), label in sorted(evidence.items()):
         if source != target and source in locations and target in locations:
-            links[(source, target)][kind] += 1
+            links[(source, target)].append((kind, source, line, label))
     return links
 
 
-def _edges(counts):
-    return [
-        {"from": source, "to": target, "weight": sum(evidence.values()) + 9 * evidence.get("build", 0),
-         "evidence": dict(sorted(evidence.items()))}
-        for (source, target), evidence in sorted(counts.items())
-    ]
+def _edge(source, target, evidence):
+    counts = Counter(kind for kind, *_ in evidence)
+    # Keep at least one source location per kind even on very busy links.
+    primary = next(k for k in ("build", "call", "import") if counts[k])
+    representatives = {}
+    anchors = {}
+    for kind, path, line, label in evidence:
+        anchor = (path, line, label)
+        representatives.setdefault(kind, anchor)
+        if len(anchors) < 8:
+            anchors[anchor] = None
+    selected = dict.fromkeys([representatives[primary], *representatives.values(), *anchors])
+    return {"from": source, "to": target, "weight": len(evidence) + 9 * counts["build"],
+            "evidence": dict(sorted(counts.items())), "kind": primary,
+            "anchors": [{"path": p, "line": line, "label": label} for p, line, label in list(selected)[:8]]}
+
+
+def _edge_views(links, *, internal=False):
+    # Preserve one weighted link per pair, including the legacy mixed L2 shape.
+    # The semantic view allows opening each kind separately at every level.
+    aggregates, semantic = [], []
+    for (source, target), evidence in sorted(links.items()):
+        edge = _edge(source, target, evidence)
+        if len(edge["evidence"]) == 1:
+            aggregates.append(edge)
+            semantic.append(edge)
+            continue
+        aggregates.append({k: edge[k] for k in ("from", "to", "weight", "evidence")} if internal else edge)
+        for kind in edge["evidence"]:
+            semantic.append(_edge(source, target, [item for item in evidence if item[0] == kind]))
+    return {"edges": aggregates, "semanticEdges": semantic}
 
 
 def _topology_edges(snapshot, modules, locations, file_links):
-    system = defaultdict(Counter)
-    internal = defaultdict(lambda: defaultdict(Counter))
-    external = defaultdict(lambda: defaultdict(Counter))
-    components = defaultdict(lambda: defaultdict(Counter))
+    system = defaultdict(list)
+    internal = defaultdict(lambda: defaultdict(list))
+    external = defaultdict(lambda: defaultdict(list))
+    components = defaultdict(lambda: defaultdict(list))
     build_aliases = defaultdict(set)
     for module, files in modules.items():
         build_aliases[module].add(module)
@@ -271,18 +297,19 @@ def _topology_edges(snapshot, modules, locations, file_links):
         source = build_aliases.get(source_path) or build_aliases.get(edge["source"], set())
         target = build_aliases.get(edge["target"], set())
         if len(source) == len(target) == 1 and source != target:
-            system[(next(iter(source)), next(iter(target)))]["build"] += 1
+            system[(next(iter(source)), next(iter(target)))].append(
+                ("build", edge["path"], edge["line"], f"{edge['kind']} · {edge['target']}"))
     for (source, target), evidence in file_links.items():
         sm, ss = locations[source]
         tm, ts = locations[target]
         if sm != tm:
-            system[(sm, tm)].update(evidence)
-            external[sm][(ss, tm)].update(evidence)
-            external[tm][(sm, ts)].update(evidence)
+            system[(sm, tm)].extend(evidence)
+            external[sm][(ss, tm)].extend(evidence)
+            external[tm][(sm, ts)].extend(evidence)
         elif ss != ts:
-            internal[sm][(ss, ts)].update(evidence)
+            internal[sm][(ss, ts)].extend(evidence)
         else:
-            components[ss][(source, target)].update(evidence)
+            components[ss][(source, target)].extend(evidence)
     return system, internal, external, components
 
 
@@ -338,22 +365,33 @@ def _data_graph(files):
         for name in (entity["name"], entity["table"]):
             aliases[name].add(entity["id"])
         fields = sorted(entity["fields"], key=lambda f: not f["primary"])
+        rules = {column: fk["onDelete"] for fk in entity["foreignKeys"] if fk.get("onDelete")
+                 for column in fk["childColumns"]}
+        visible = [f | {"onDelete": rules[f["name"]]} if f["name"] in rules else f for f in fields[:20]]
         title = _role(entity["table"]) or repo_analyzer._split_words(entity["table"])
         if title == "核心步骤":
             title = "业务数据"
         nodes.append({
             "id": entity["id"], "title": f"{title}表", "subtitle": entity["table"],
-            "fieldCount": len(fields), "fields": fields[:6],
+            "fieldCount": len(fields), "fields": visible,
             "anchors": [_anchor(entity["path"], entity["line"], entity["end"], entity["table"])],
         })
     edges = []
     for entity in entities:
-        for fk in entity["foreignKeys"]:
+        for idx, fk in enumerate(entity["foreignKeys"]):
             matches = aliases[fk["target"]]
             if len(matches) == 1:
-                edges.append({"from": entity["id"], "to": next(iter(matches)), "kind": "foreignKey",
-                              "childColumns": fk["childColumns"], "parentColumns": fk["parentColumns"]})
-    return {"nodes": nodes, "edges": edges}
+                line = entity["foreignKeyLines"][idx] if "foreignKeyLines" in entity else fk.get("line", entity["line"])
+                label = f"{entity['table']}.{', '.join(fk['childColumns'])} → {fk['target']}"
+                edge = {"from": entity["id"], "to": next(iter(matches)), "kind": "foreignKey",
+                        "childColumns": fk["childColumns"], "parentColumns": fk["parentColumns"],
+                        "anchors": [{"path": entity["path"], "line": line, "label": label}]}
+                if fk.get("onDelete"):
+                    edge["onDelete"] = fk["onDelete"]
+                edges.append(edge)
+    # Keep the original shape for relations without an explicit delete rule.
+    legacy = [e if "onDelete" in e else {k: v for k, v in e.items() if k != "anchors"} for e in edges]
+    return {"nodes": nodes, "edges": legacy, "semanticEdges": edges}
 
 
 def build_topology(repo: Path, repo_name: str, revision: str, open_notes: list[dict] | None = None) -> dict:
@@ -363,7 +401,7 @@ def build_topology(repo: Path, repo_name: str, revision: str, open_notes: list[d
     system, internal, external, components = _topology_edges(snapshot, modules, locations, file_links)
     inbound = Counter()
     for (_, target), evidence in file_links.items():
-        inbound[target] += sum(evidence.values())
+        inbound[target] += len(evidence)
     l1_nodes, l2, l3 = [], {}, {}
     for module, files in modules.items():
         title, description = _module_title(module, profile, files)
@@ -388,15 +426,17 @@ def build_topology(repo: Path, repo_name: str, revision: str, open_notes: list[d
                      "anchors": [_file_anchor(f)], "issueCount": 0}
                     for f in core
                 ],
-                "edges": _edges({pair: counts for pair, counts in components[sub_id].items()
-                                 if core_paths.issuperset(pair)}),
+                **_edge_views({pair: evidence for pair, evidence in components[sub_id].items()
+                               if core_paths.issuperset(pair)}),
                 "macroFlows": _macro_flows(title, group, scores, snapshot.get("_sources", {}), language),
             }
-        l2[module] = {"nodes": l2_nodes, "edges": _edges(internal[module]), "externalLinks": _edges(external[module])}
+        outward = _edge_views(external[module])
+        l2[module] = {"nodes": l2_nodes, **_edge_views(internal[module], internal=True),
+                      "externalLinks": outward["edges"], "semanticExternalLinks": outward["semanticEdges"]}
     topology = {
         "repoName": repo_name, "language": language, "revision": snapshot["revision"],
         "commit": snapshot["commit"], "stats": snapshot["metrics"],
-        "l1": {"nodes": l1_nodes, "edges": _edges(system)}, "l2": l2, "l3": l3,
+        "l1": {"nodes": l1_nodes, **_edge_views(system)}, "l2": l2, "l3": l3,
         "dataGraph": _data_graph(f for files in modules.values() for f in files),
     }
     return overlay_note_counts(topology, open_notes) if open_notes else topology

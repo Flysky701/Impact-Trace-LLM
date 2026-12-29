@@ -11,6 +11,7 @@ from .openai_budget import Budget, BudgetError, MAX_OUTPUT_TOKENS, MODEL as SOL_
 from .security import timestamp
 
 PROVIDERS = {"openai_compatible", "gemini", "anthropic"}
+PROMPT_VERSION = "impact-explain-v2"
 
 PRESETS = [
     {"id": "deepseek", "label": "DeepSeek", "provider": "openai_compatible",
@@ -247,7 +248,7 @@ def list_models(cfg: dict) -> list[dict]:
 
 
 def call_llm(cfg: dict, system_prompt: str, user_prompt: str,
-             temperature: float = 0.2, timeout: float = 65.0) -> str:
+             temperature: float = 0.2, timeout: float = 65.0, *, metadata: dict | None = None) -> str:
     api_key = cfg.get("api_key", "").strip()
     if not api_key:
         raise LLMError("尚未配置 API Key，请先在右上角「AI 模型设置」中填入密钥。")
@@ -324,22 +325,27 @@ def call_llm(cfg: dict, system_prompt: str, user_prompt: str,
 
     try:
         payload = resp.json()
+        if metadata is not None:
+            usage = payload.get("usageMetadata" if provider == "gemini" else "usage")
+            metadata["usage"] = usage if isinstance(usage, dict) else None
         if provider == "gemini":
             parts = payload["candidates"][0]["content"]["parts"]
             return "".join(p.get("text", "") for p in parts).strip()
         if provider == "anthropic":
             return "".join(b.get("text", "") for b in payload["content"] if b.get("type") == "text").strip()
-        return str(payload["choices"][0]["message"]["content"]).strip()
-    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        return payload["choices"][0]["message"]["content"].strip()
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:
         raise LLMError("模型返回格式无法解析，请确认接口兼容所选协议。") from exc
 
 
 def extract_json(raw: str) -> dict:
+    if not isinstance(raw, str):
+        raise LLMError("模型未返回 JSON 文本。")
     cleaned = raw.strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, re.S)
+    fence = re.search(r"```(?:json)?\s*(.*?)\s*```", cleaned, re.S)
     if fence:
         cleaned = fence.group(1)
-    else:
+    elif not cleaned.startswith(("[", "{", '"')):
         start, end = cleaned.find("{"), cleaned.rfind("}")
         if start != -1 and end > start:
             cleaned = cleaned[start:end + 1]
@@ -352,24 +358,43 @@ def extract_json(raw: str) -> dict:
     return parsed
 
 
-def sanitize_anchors(items, valid_paths: set[str]) -> list[dict]:
+def _line_number(value):
+    if type(value) is int:
+        return value if value > 0 else 0
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,18}", value.strip()):
+        return int(value)
+    return 0
+
+
+def sanitize_anchors(items, valid_paths: set[str], file_line_counts: dict[str, int] | None = None,
+                     *, stats: dict | None = None) -> list[dict]:
     if not isinstance(items, list):
-        return []
+        items = [] if items is None else [items]
     verified = []
-    for item in items[:6]:
-        if not isinstance(item, dict):
+    for item in items:
+        if len(verified) == 6:
+            break
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
             continue
-        path = str(item.get("path", "")).strip()
-        if path not in valid_paths:
+        path = item["path"].strip()
+        line = _line_number(item.get("line"))
+        if path not in valid_paths or not line:
             continue
-        line = max(1, int(item.get("line") or 1))
-        end = max(line, int(item.get("end") or line))
+        end = max(line, _line_number(item.get("end")))
+        if file_line_counts is not None:
+            limit = file_line_counts.get(path, 0)
+            if line > limit:
+                continue
+            end = min(limit, end)
+        label = item.get("label")
         verified.append({
             "path": path,
             "line": line,
             "end": end,
-            "label": str(item.get("label") or path.rsplit("/", 1)[-1])[:120],
+            "label": (label if isinstance(label, str) and label else path.rsplit("/", 1)[-1])[:120],
         })
+    if stats is not None:
+        stats["droppedAnchorsCount"] = stats.get("droppedAnchorsCount", 0) + len(items) - len(verified)
     return verified
 
 
@@ -501,7 +526,15 @@ def generate_overview_with_llm(cfg: dict, context_pack: dict, valid_paths: set[s
     return result
 
 
-def explain_change_with_llm(cfg: dict, change_pack: dict, valid_paths: set[str]) -> dict:
+def _text_field(item, key, limit):
+    value = item.get(key, "")
+    if not isinstance(value, str):
+        raise LLMError(f"模型返回的 {key} 不是文本。")
+    return value.strip()[:limit]
+
+
+def explain_change_with_llm(cfg: dict, change_pack: dict, valid_paths: set[str],
+                            file_line_counts: dict[str, int] | None = None) -> dict:
     system_prompt = (
         "你是一位资深的团队代码审阅搭档。请用大白话向提交者和审阅者解释这次代码变更：\n"
         "1. 先不堆砌类名，直接说清楚：这次动了哪块业务能力、修改前后程序的运行步骤有什么不同。\n"
@@ -509,24 +542,44 @@ def explain_change_with_llm(cfg: dict, change_pack: dict, valid_paths: set[str])
         "3. anchors 只能引用输入变更中真实存在的 path 与行号。\n"
         "只输出纯 JSON 对象：{headline, beforeVsAfter, riskPoints:[{title,detail,anchors}], testSuggestions:[字符串]}。"
     )
-    raw = call_llm(cfg, system_prompt, json.dumps(change_pack, ensure_ascii=False))
+    metadata = {"promptVersion": PROMPT_VERSION, "usage": None, "droppedAnchorsCount": 0}
+    started = time.monotonic()
+    raw = call_llm(cfg, system_prompt, json.dumps(change_pack, ensure_ascii=False), metadata=metadata)
+    metadata["latencyMs"] = int((time.monotonic() - started) * 1000)
     parsed = extract_json(raw)
+    risk_items = parsed.get("riskPoints", [])
+    suggestions = parsed.get("testSuggestions", [])
+    if isinstance(suggestions, str):
+        suggestions = [suggestions]
+    if not isinstance(risk_items, list) or not isinstance(suggestions, list):
+        raise LLMError("模型返回的风险点或测试建议格式无效。")
+    extra = {key: _text_field(parsed, key, 600) for key in ("summary", "impactSummary", "flowNarrative")
+             if key in parsed}
+    headline = _text_field(parsed, "headline", 220) or extra.get("summary", "")[:220]
+    comparison = (_text_field(parsed, "beforeVsAfter", 600) or extra.get("flowNarrative")
+                  or extra.get("impactSummary", ""))
+    if "anchors" in parsed:
+        extra["anchors"] = sanitize_anchors(parsed["anchors"], valid_paths, file_line_counts, stats=metadata)
     risks = []
-    for item in (parsed.get("riskPoints") or [])[:5]:
-        if isinstance(item, dict) and item.get("title"):
+    for item in risk_items[:5]:
+        if isinstance(item, dict) and (title := _text_field(item, "title", 100)):
             risks.append({
-                "title": str(item["title"])[:100],
-                "detail": str(item.get("detail") or "")[:320],
-                "anchors": sanitize_anchors(item.get("anchors"), valid_paths),
+                "title": title,
+                "detail": _text_field(item, "detail", 320),
+                "anchors": sanitize_anchors(item.get("anchors"), valid_paths, file_line_counts, stats=metadata),
             })
-    tests = [str(x)[:160] for x in (parsed.get("testSuggestions") or [])[:5] if isinstance(x, str) and x.strip()]
+    tests = [x.strip()[:160] for x in suggestions[:5] if isinstance(x, str) and x.strip()]
+    if (risk_items and not risks) or (suggestions and not tests) or not (headline or comparison or tests or risks):
+        raise LLMError("模型未返回可用的变更解读。")
     return {
         "mode": "llm",
-        "model": cfg["model"],
-        "headline": str(parsed.get("headline") or "已完成变更白话解读")[:220],
-        "beforeVsAfter": str(parsed.get("beforeVsAfter") or "")[:600],
+        "model": cfg.get("model", "deepseek-chat"),
+        "headline": headline or "已完成变更白话解读",
+        "beforeVsAfter": comparison,
         "riskPoints": risks,
         "testSuggestions": tests,
+        "metadata": metadata,
+        **extra,
     }
 
 
@@ -539,11 +592,12 @@ def answer_question_with_llm(cfg: dict, question_pack: dict, valid_paths: set[st
     )
     raw = call_llm(cfg, system_prompt, json.dumps(question_pack, ensure_ascii=False))
     parsed = extract_json(raw)
-    points = [str(x)[:200] for x in (parsed.get("keyPoints") or [])[:5] if isinstance(x, str) and x.strip()]
+    items = parsed.get("keyPoints")
+    points = [x[:200] for x in items[:5] if isinstance(x, str) and x.strip()] if isinstance(items, list) else []
     return {
         "mode": "llm",
         "model": cfg["model"],
-        "answer": str(parsed.get("answer") or "已根据仓库上下文整理如下线索。")[:1500],
+        "answer": _text_field(parsed, "answer", 1500) or "已根据仓库上下文整理如下线索。",
         "keyPoints": points,
         "anchors": sanitize_anchors(parsed.get("anchors"), valid_paths),
     }

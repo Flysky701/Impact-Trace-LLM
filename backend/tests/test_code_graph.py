@@ -4,6 +4,7 @@ import pytest
 pytest.importorskip("tree_sitter_language_pack", reason="离线 Demo 需要 requirements-analysis.txt")
 pytest.importorskip("tree_sitter_kotlin", reason="离线 Demo 需要 requirements-analysis.txt")
 
+from app import code_graph, git_service, repo_analyzer
 from app.code_graph import analyze, line_changes, parse_kotlin
 
 
@@ -94,3 +95,28 @@ def test_git_snapshot_compare_ignores_crlf_and_preserves_real_changed_function(t
     assert [s["qualified"] for s in changed] == ["Sample.work"]
     assert changed[0]["flow"][0]["label"] == "fresh()"
     assert result["before"]["commit"] == result["after"]["commit"]
+
+
+def test_gradle_patches_and_oversized_kotlin_files(tmp_path):
+    git_service.git(tmp_path, "init", "-q")
+    (tmp_path / "A.kt").write_bytes(b"fun work() = unknown()\n")
+    (tmp_path / "Large.kt").write_bytes(b"x" * (code_graph.MAX_FILE_BYTES + 1))
+    (tmp_path / "Broken.kt").write_bytes(b"fun broken( {\n")
+    for name in code_graph.BUILD_FILES:
+        (tmp_path / name).write_bytes(b"// old\n")
+    git_service.git(tmp_path, "add", ".")
+    git_service.create_commit(tmp_path, "base", identity=("Test", "test@example.invalid"))
+    for name in code_graph.BUILD_FILES:
+        (tmp_path / name).write_bytes(b"// new\n")
+    raw = analyze(tmp_path, {"sourceRoots": [{"path": "", "module": "app"}], "buildFiles": ["build.gradle.kts"]})
+    for side in ("before", "after"):
+        snap = raw[side]
+        assert code_graph.BUILD_FILES <= raw["sources"][side].keys()
+        assert [s["path"] for s in snap["skippedFiles"]] == ["Large.kt"]
+        assert snap["parseErrorFilePaths"] == ["Broken.kt"]
+        assert {"caller": "work", "target": "unknown", "path": "A.kt", "line": 1} in snap["unresolvedCalls"]
+    report = repo_analyzer.analyze_change(tmp_path, "Kotlin", "HEAD", "WORKTREE")
+    assert report["status"] == "partial"
+    assert report["diagnostics"]["skippedFiles"] == raw["before"]["skippedFiles"]
+    assert {c["path"] for c in report["fileChanges"]} == code_graph.BUILD_FILES
+    assert all("-// old" in c["diff"] and "+// new" in c["diff"] for c in report["fileChanges"])

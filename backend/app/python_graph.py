@@ -7,6 +7,18 @@ from pathlib import Path
 from . import code_graph, git_service as git
 
 BRANCH_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.ExceptHandler, ast.Match)
+NESTED_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+MAX_PYTHON_FILES = 2000
+
+
+def _owned_nodes(nodes):
+    stack = list(reversed(nodes))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, NESTED_DEFS):
+            continue
+        yield node
+        stack.extend(reversed(list(ast.iter_child_nodes(node))))
 
 
 def _compact(text: str, limit: int = 150) -> str:
@@ -18,8 +30,6 @@ def _slice_lines(lines: list[str], start: int, end: int) -> str:
 
 
 def _py_statements(nodes: list[ast.stmt], path: str, lines: list[str], depth: int = 0) -> list[dict]:
-    if depth > 6:
-        return []
     items = []
     for stmt in nodes:
         if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
@@ -29,17 +39,26 @@ def _py_statements(nodes: list[ast.stmt], path: str, lines: list[str], depth: in
         raw = _slice_lines(lines, line, end)
         head = _compact(raw.splitlines()[0] if raw else ast.dump(stmt))
         entry = {"kind": "step", "label": head, "code": raw, "path": path, "line": line, "end": end, "children": []}
-        if isinstance(stmt, ast.If):
-            cond = _compact(ast.unparse(stmt.test) if hasattr(ast, "unparse") else head)
+        if depth > 6:
+            entry["collapsed"] = "深层嵌套语句"
+        elif isinstance(stmt, NESTED_DEFS):
+            entry["collapsed"] = "嵌套类定义" if isinstance(stmt, ast.ClassDef) else "嵌套函数定义"
+        elif isinstance(stmt, (ast.Match, ast.With, ast.AsyncWith)):
+            entry["collapsed"] = "match / case" if isinstance(stmt, ast.Match) else "with / async with"
+        elif isinstance(stmt, ast.If):
+            cond = _compact(ast.unparse(stmt.test))
             entry.update(kind="if", label=f"if {cond}")
             entry["branches"] = [
                 {"label": "是", "items": _py_statements(stmt.body, path, lines, depth + 1)},
                 {"label": "否", "items": _py_statements(stmt.orelse, path, lines, depth + 1)},
             ]
         elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
-            entry.update(kind="loop", label=head.rstrip(":"))
+            label = (f"while {ast.unparse(stmt.test)}" if isinstance(stmt, ast.While)
+                     else f"for {ast.unparse(stmt.target)} in {ast.unparse(stmt.iter)}")
+            entry.update(kind="loop", label=_compact(label))
             entry["children"] = _py_statements(stmt.body, path, lines, depth + 1)
-        elif isinstance(stmt, ast.Try):
+            entry["otherwise"] = _py_statements(stmt.orelse, path, lines, depth + 1)
+        elif isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
             entry.update(kind="try", label="try / except 异常保护", branches=[
                 {"label": "正常路径", "items": _py_statements(stmt.body, path, lines, depth + 1)},
             ])
@@ -49,13 +68,20 @@ def _py_statements(nodes: list[ast.stmt], path: str, lines: list[str], depth: in
                     "label": f"捕获 {h_name}",
                     "items": _py_statements(handler.body, path, lines, depth + 1),
                 })
+            entry["otherwise"] = _py_statements(stmt.orelse, path, lines, depth + 1)
             if stmt.finalbody:
                 entry["branches"].append({
                     "label": "finally 清理",
                     "items": _py_statements(stmt.finalbody, path, lines, depth + 1),
                 })
-        elif isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
-            entry["kind"] = "exit"
+        else:
+            entry["label"] = _compact(ast.unparse(stmt))
+            if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+                entry.update(kind="exit", jump=type(stmt).__name__.lower())
+            elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, (ast.Call, ast.Await)):
+                entry["cfgKind"] = "call"
+            if any(isinstance(n, ast.comprehension) for n in _owned_nodes([stmt])):
+                entry["collapsed"] = "推导式 / 生成器表达式"
         items.append(entry)
     return items
 
@@ -77,6 +103,13 @@ def _name(node):
 
 def _literal_text(value):
     return value.value if isinstance(value, ast.Constant) and isinstance(value.value, str) else ""
+
+
+def _delete_rule(node):
+    if isinstance(node, ast.Call):
+        node = node.func
+    rule = _literal_text(node) or _name(node)
+    return {"onDelete": rule} if rule else {}
 
 
 def _model_fields(stmt):
@@ -109,14 +142,17 @@ def _model_fields(stmt):
                     if isinstance(arg, ast.Call) and _name(arg.func) == "ForeignKey" and arg.args:
                         target, _, key = _literal_text(arg.args[0]).rpartition(".")
                         if target:
-                            foreign.append({"target": target, "parentColumns": [key], "childColumns": [column]})
+                            rule = next((kw.value for kw in arg.keywords if kw.arg == "ondelete"), None)
+                            foreign.append({"target": target, "parentColumns": [key], "childColumns": [column],
+                                            "line": arg.lineno, **_delete_rule(rule)})
             elif _name(value.func) in ("ForeignKey", "OneToOneField"):
                 related = value.args[0] if value.args else keywords.get("to")
                 target = (_literal_text(related) or _name(related)).rsplit(".", 1)[-1]
                 if target:
+                    rule = keywords.get("on_delete") or (value.args[1] if len(value.args) > 1 else None)
                     foreign.append({"target": stmt.name if target == "self" else target,
                                     "parentColumns": [_literal_text(keywords.get("to_field")) or "id"],
-                                    "childColumns": [column]})
+                                    "childColumns": [column], "line": value.lineno, **_delete_rule(rule)})
         fields.append({"name": column, "type": field_type, "primary": primary, "line": item.lineno})
     return table, fields, foreign
 
@@ -189,16 +225,14 @@ def parse_python(path: str, source: str, module: str, test: bool = False) -> dic
                 visit_defs(stmt.body, (*parents, stmt.name))
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 qual = ".".join((*parents, stmt.name))
-                line = stmt.lineno
+                line = min((d.lineno for d in stmt.decorator_list), default=stmt.lineno)
                 end = stmt.end_lineno or line
                 raw = _slice_lines(lines, line, end)
                 args_str = ast.unparse(stmt.args)
                 identity = f"{path}::{qual}({args_str})"
                 calls = []
                 branches = 0
-                for sub in ast.walk(stmt):
-                    if sub is not stmt and isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                        continue
+                for sub in _owned_nodes(stmt.body):
                     if isinstance(sub, BRANCH_NODES):
                         branches += 1
                     if isinstance(sub, ast.Call):
@@ -210,6 +244,7 @@ def parse_python(path: str, source: str, module: str, test: bool = False) -> dic
                     "module": module, "kind": "function", "test": test, "path": path, "line": line, "end": end,
                     "lines": end - line + 1, "branches": branches, "calls": calls,
                     "signature": _compact(f"def {stmt.name}({args_str})", 200),
+                    "definitionLine": stmt.lineno,
                     "fingerprint": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
                     "parseError": False,
                     "flow": _py_statements(stmt.body, path, lines),
@@ -307,26 +342,19 @@ def connect_python(snapshot_data: dict) -> None:
             call["resolution"] = "candidate" if call["targets"] else "unresolved"
 
     snapshot_data["importEdges"] = import_edges
+    code_graph.record_diagnostics(snapshot_data)
 
 
 def snapshot_python(repo: Path, revision: str) -> dict:
     working = revision == "WORKTREE"
     sha = git.resolve_revision(repo, "HEAD" if working else revision)
-    entries = {} if working else code_graph.tree_entries(repo, sha)
+    entries = None if working else code_graph.tree_entries(repo, sha)
     names = code_graph.worktree_names(repo) if working else entries
     py_paths = sorted(
         p for p in names
         if p.endswith(".py") and not any(part.startswith(".") or part in ("venv", "node_modules", "dist", "build") for part in p.split("/"))
-    )[:2000]
-    if working:
-        sources = {}
-        root_resolved = repo.resolve()
-        for p in py_paths:
-            f = repo / p
-            if f.is_file() and not f.is_symlink() and f.resolve().is_relative_to(root_resolved) and f.stat().st_size <= 2 * 1024 * 1024:
-                sources[p] = f.read_text(encoding="utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-    else:
-        sources = code_graph.read_blobs(repo, entries, py_paths)
+    )
+    sources, skipped = code_graph.read_sources(repo, entries, py_paths, MAX_PYTHON_FILES)
 
     parsed_files = []
     for p, content in sources.items():
@@ -340,6 +368,7 @@ def snapshot_python(repo: Path, revision: str) -> dict:
         "buildEdges": [],
         "excluded": [],
         "derivedSources": [],
+        "skippedFiles": skipped,
         "_sources": sources,
     }
     connect_python(data)
