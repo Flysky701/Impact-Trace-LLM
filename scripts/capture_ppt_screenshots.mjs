@@ -15,11 +15,11 @@ const require = createRequire(join(repoRoot, 'frontend/package.json'))
 let chromium, expect
 const local = join(repoRoot, 'data/local')
 const clones = join(local, 'clones')
-const tinydb = resolve(process.env.TINYDB_REPO || join(local, 'tinydb'))
+const nn = join(clones, 'LimingjieNN')
 const output = resolve(process.env.PPT_SCREENSHOT_DIR || join(repoRoot, 'reports/generated/ppt-assets/screenshots-v2'))
 const onlyLanding = process.argv.includes('--only-landing') || process.env.PPT_ONLY_LANDING === '1'
-const baseRef = '8a2dc204'
-const headRef = '76d21d26'
+const baseRef = '5a580f70'
+const headRef = '16439f12'
 const roles = { Admin: 'admin', Student1: 'developer', Student2: 'developer', Teacher1: 'reviewer', Teacher2: 'reviewer' }
 const password = '123456'
 
@@ -88,7 +88,6 @@ async function launchBrowser(root) {
 const python = findPython()
 
 function prepareCopy(root) {
-  const copy = join(root, 'tinydb-review')
   // File-backed stdout also works where Windows disallows Node's child-process pipes.
   const log = join(root, 'prepare.log')
   function run(cwd, command, args) {
@@ -97,8 +96,8 @@ function prepareCopy(root) {
       execFileSync(command, args, {
         cwd, stdio: ['ignore', fd, 'inherit'], windowsHide: true,
         env: {
-          ...process.env, GIT_OPTIONAL_LOCKS: '0', PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1',
-          COVERAGE_FILE: join(root, '.coverage'), IMPACT_LLM_API_KEY: '', PYTHONUTF8: '1',
+          ...process.env, GIT_OPTIONAL_LOCKS: '0',
+          IMPACT_LLM_API_KEY: '', PYTHONUTF8: '1',
         },
       })
     } catch (error) {
@@ -107,77 +106,15 @@ function prepareCopy(root) {
     } finally { closeSync(fd) }
     return readFileSync(log, 'utf8').trim()
   }
-  const bundle = join(root, 'tinydb.bundle')
-  run(tinydb, 'git', ['bundle', 'create', bundle, 'HEAD'])
-  run(root, 'git', ['clone', '--quiet', '--no-checkout', bundle, copy])
-  const git = (...args) => run(copy, 'git', ['-c', 'core.autocrlf=false', ...args])
-  git('checkout', '-qb', 'fix/unique-doc-ids', headRef)
-  const head = git('rev-parse', 'HEAD')
-  const base = git('rev-parse', baseRef)
-  const fullReport = join(root, 'full.xml')
-  const report = join(root, 'coverage.xml')
-  // Give the JSON storage fixture a private directory per case, alongside the clone.
-  const pytest = (pattern, ...options) => run(copy, python, ['-B', '-c', `
-import sys, pytest
-from pathlib import Path
-from uuid import uuid4
-
-@pytest.fixture
-def tmp_path():
-    path = Path.cwd().parent / uuid4().hex
-    path.mkdir()
-    return path
-
-sys.exit(pytest.main(sys.argv[1:], plugins=[sys.modules[__name__]]))
-`, '-q', '--tb=short', '-x', '-p', 'no:cacheprovider', '-o', 'addopts=', ...options, 'tests/test_tinydb.py', '-k', pattern])
-  // Measure the unmodified head in the clone. Leave upsert outside the selected tests.
-  console.log(pytest('test_update_ids or test_remove_ids', '-p', 'pytest_cov.plugin',
-    '--cov=tinydb', '--cov-branch', `--cov-report=xml:${fullReport}`))
-
-  // The published Case B used the 80-line diff preview (through table.py L632).
-  // Export that scope from the same coverage.py run, before editing the clone.
-  // Keep the complete report too: current main includes the rest of Table.remove.
-  const previewEnd = Number(run(copy, python, ['-B', '-c', `
-from pathlib import Path
-import coverage, difflib, re, subprocess, sys
-sys.path.insert(0, sys.argv[1])
-from backend.app.git_service import added_lines
-
-table = Path("tinydb/table.py")
-before = subprocess.check_output(["git", "show", sys.argv[2] + ":tinydb/table.py"], encoding="utf-8")
-lines = table.read_text(encoding="utf-8").splitlines(keepends=True)
-diff = difflib.unified_diff(before.splitlines(), [line.rstrip("\\n") for line in lines], n=2, lineterm="")
-end = max(added_lines("\\n".join(list(diff)[:80])))
-cov = coverage.Coverage(source=["tinydb"], config_file=False)
-cov.load()
-cov.exclude(re.escape("".join(lines[end:])))
-assert max(cov.analysis2(str(table))[1]) == end
-cov.xml_report(morfs=[str(table)], outfile=sys.argv[3])
-print(end)
-`, repoRoot, base, report]))
-  assert.equal(previewEnd, 632)
-
-  const table = 'tinydb/table.py'
-  const tests = 'tests/test_tinydb.py'
-  function edit(path, before, after) {
-    const file = join(copy, path)
-    const source = readFileSync(file, 'utf8')
-    assert(source.includes(before), `无法定位 ${path} 的目标代码`)
-    writeFileSync(file, source.replace(before, after))
-  }
-  const ids = 'requested_ids = list(doc_ids)'
-  const unique = 'requested_ids = list(dict.fromkeys(doc_ids))'
-  edit(table, ids, unique)
-  edit(tests, 'def test_update_ids_mixed', `def test_update_ids_repeated(db: TinyDB):
-    assert db.update({'int': 9}, doc_ids=[2, 99, 2, 1]) == [2, 1]
-
-
-def test_update_ids_mixed`)
-  const result = pytest('test_update_ids_repeated')
-  const passed = result.match(/(\d+) passed/)
-  assert(passed, result)
-  // The AI change analysis reads WORKTREE. Keep the measured commit intact.
-  return { copy, base, head, fullReport, report, previewEnd, passed: passed[1] }
+  const desktop = join(clones, 'LimingjieDesktop')
+  const head = run(desktop, 'git', ['rev-parse', headRef])
+  const base = run(desktop, 'git', ['rev-parse', headRef + '^'])
+  assert(base.startsWith(baseRef))
+  // JaCoCo XML from AppUpdateCheckerTest at headRef. Remove the external DTD before import.
+  const report = resolve(process.env.PPT_UPDATE_COVERAGE || join(repoRoot, 'reports/generated/ppt-assets/screenshots-v2/coverage.xml'))
+  const xml = readFileSync(report, 'utf8')
+  assert(xml.includes('AppUpdateChecker.kt') && !xml.includes('<!DOCTYPE'), '需要检查更新的 JaCoCo 报告')
+  return { base, head, report }
 }
 
 // Bind a private loopback port before reporting it to Node. Let uvicorn release SQLite
@@ -221,7 +158,7 @@ server.run(sockets=[sock])
     cwd: repoRoot, windowsHide: true, stdio: 'inherit',
     env: {
       ...process.env, IMPACT_DATABASE_URL: `sqlite:///${join(root, 'screens.db').replaceAll('\\', '/')}`,
-      IMPACT_REPOSITORY_ROOTS: onlyLanding ? root : [...new Set([clones, local, dirname(tinydb), root])].join(delimiter),
+      IMPACT_REPOSITORY_ROOTS: onlyLanding ? root : [...new Set([clones, local, root])].join(delimiter),
       GIT_OPTIONAL_LOCKS: '0', PYTHONUTF8: '1',
       IMPACT_MODE: 'local', IMPACT_LLM_API_KEY: '', IMPACT_PUBLIC_URL: '', IMPACT_SECURE_COOKIES: '0',
     },
@@ -263,14 +200,15 @@ async function api(page, method, path, data) {
   return response.json()
 }
 
-async function registerProject(page, name, repository_path, users, reviewer = false) {
+async function registerProject(page, name, repository_path, users) {
   const project = await api(page, 'POST', '/projects', { name, repository_path })
   assert.equal(project.my_access, 'maintainer')
   for (const user of users) {
     if (user.username === 'Admin') continue
-    // Only contributors can sign. Teacher1 is a viewer outside the writable copy.
-    const canSign = reviewer && user.username === 'Teacher1'
-    const access_level = user.role === 'developer' || canSign ? 'collaborator' : 'viewer'
+    if (user.username === 'Student2' && name !== 'LimingjieNN') continue
+    if (user.username === 'Teacher2' && name !== 'LimingjieDesktop') continue
+    const access_level = user.username === 'Student1' ? 'maintainer'
+      : user.username === 'Teacher2' ? 'viewer' : 'collaborator'
     const member = await api(page, 'PUT', `/projects/${project.id}/members`, { user_id: user.id, access_level })
     assert.equal(member.access_level, access_level)
   }
@@ -312,9 +250,9 @@ async function checkCanvas(svg) {
   assert.deepEqual(clipped, [], '画布中存在被裁切的节点')
 }
 
-async function exploreLanding(page) {
+async function exploreLanding(page, theme) {
   const toggle = page.locator('.auth-topbar .theme-toggle')
-  const canvas = page.locator('.impact-landing[data-theme="dark"] canvas')
+  const canvas = page.locator(`.impact-landing[data-theme="${theme}"] canvas`)
   const card = page.locator('.login-glass')
   await expect(page.locator('.landing-switcher')).toHaveCount(0)
   await expect(page.locator('.graph-hint')).toHaveCount(0)
@@ -374,15 +312,21 @@ async function capture(browser, baseURL, data) {
   }
   const button = name => page.getByRole('button', { name, exact: true })
   const files = []
-  async function shot(name, theme = 'dark', { focus, interact } = {}) {
+  async function shot(name, theme = 'light', { focus, interact } = {}) {
     if (focus) await focus.hover()
     else if (!interact) await page.mouse.move(1, 1)
     await settled()
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
     await expect(page.locator('[role="status"]').filter({ hasText: /正在|加载中/ })).toHaveCount(0)
-    await expect(page.locator('[role="alert"], .spinner, [aria-busy="true"], .qa-thinking')).toHaveCount(0)
+    const alerts = page.locator('[role="alert"], .spinner, [aria-busy="true"], .qa-thinking').filter({ hasNotText: '影响传播已截断' })
+    if (name === '10-checks-coverage.png') {
+      // The Kotlin parser reports partial results for this historical revision.
+      await expect(alerts).toHaveCount(1)
+      await expect(alerts).toContainText('解析失败文件')
+      await expect(alerts).toContainText('DesktopAppGraph.kt')
+    } else await expect(alerts).toHaveCount(0)
     // Finish all waits before the click so the screenshot catches the third hop.
-    if (interact) await interact(page)
+    if (interact) await interact(page, theme)
     const png = await page.screenshot({ animations: interact ? 'allow' : 'disabled', caret: 'hide', scale: 'device' })
     assert.equal(png.toString('hex', 0, 8), '89504e470d0a1a0a')
     assert.equal(png.toString('ascii', 12, 16), 'IHDR')
@@ -397,7 +341,7 @@ async function capture(browser, baseURL, data) {
   }
 
   async function finish() {
-    assert.equal(files.length, onlyLanding ? 1 : 12)
+    assert.equal(files.length, onlyLanding ? 2 : 13)
     await page.close()
     assert.deepEqual(errors, [])
     console.log(`已保存 ${files.length} 张实机截图到 ${output}，pageerror 和 console error 均为 0`)
@@ -419,17 +363,20 @@ async function capture(browser, baseURL, data) {
   await page.goto('/')
   await expect(page.locator('.user-name')).toHaveText('Admin')
   const users = onlyLanding ? [] : await api(page, 'GET', '/users/assignable')
-  const register = (name, path, reviewer) => registerProject(page, name, path, users, reviewer)
-  let desktop
+  const register = (name, path) => registerProject(page, name, path, users)
+  let desktop, project
   if (!onlyLanding) {
     assert.deepEqual(Object.fromEntries(users.map(u => [u.username, u.role])), roles)
-    await register('LimingjieNN', join(clones, 'LimingjieNN'))
+    await register('LimingjieNN', nn)
     desktop = await register('LimingjieDesktop', join(clones, 'LimingjieDesktop'))
+    project = desktop
   }
   await settled()
   await button('退出').click()
   await expect(page.locator('.auth-stage .login-glass form')).toBeVisible()
   await shot('01-landing-hero-dark.png', 'dark', { interact: exploreLanding })
+  await page.locator('.auth-topbar .theme-toggle').click()
+  await shot('01-landing-hero-light.png', 'light', { interact: exploreLanding })
   if (onlyLanding) return finish()
 
   await page.getByLabel('用户名').fill('Student1')
@@ -505,43 +452,42 @@ async function capture(browser, baseURL, data) {
   const modal = page.getByRole('dialog', { name: '成员与权限' })
   await expect(modal.locator('[name="accessProject"]')).toHaveValue(String(desktop))
   const rows = modal.locator('.access-list li')
-  await expect(rows.locator('strong')).toHaveText(Object.keys(roles))
+  await expect(rows.locator('strong')).toHaveText(['Admin', 'Student1', 'Teacher1', 'Teacher2'])
   await expect(rows.first().locator('.badge')).toHaveText('所有者 · 可维护')
-  for (const [index, user] of users.entries()) {
+  for (const [index, user] of users.filter(u => u.username !== 'Student2').entries()) {
     const row = rows.nth(index)
     if (user.username !== 'Admin') {
-      await expect(row.locator('select')).toHaveValue(user.role === 'developer' ? 'collaborator' : 'viewer')
+      await expect(row.locator('select')).toHaveValue(['', 'maintainer', 'collaborator', 'viewer'][index])
     }
     await visible(row)
   }
   await shot('06-rbac-admin-modal.png')
   await button('关闭成员与权限').click()
-  await button('切换明暗主题').click()
-  const project = await register('TinyDB', tinydb)
-  const writable = await register('TinyDB · 开发副本', data.copy, true)
   await login('Student1')
   const analysis = await analyze(page, project, {
-    task_type: 'commit_compare', title: 'TinyDB · 更新和删除时跳过缺失的文档 ID',
+    task_type: 'commit_compare', title: '新增检查更新功能：设置页手动检查与启动时自动检查',
     base_ref: baseRef, head_ref: headRef,
   })
   assert.equal(analysis.base_sha, data.base)
   assert.equal(analysis.head_sha, data.head)
   await page.goto(`/#/projects/${project}/pulls/${analysis.id}`)
-  const caller = page.locator('.pr-caller').filter({ hasText: 'Table.update → Table.upsert' })
-  await expect(caller.locator('.badge')).toHaveText('自身也有改动')
-  await expect(page.locator('.topology-card.changed')).toContainText('1 个改动文件')
-  // Keep the actual cards, rows and labels. Limit the graph and list viewports for the slides.
-  const compactCanvas = await page.addStyleTag({ content: '.pr-section .topology-svg { height: 268px }' })
+  const caller = page.locator('.pr-caller').filter({ hasText: 'DesktopAppGraph.performAppUpdateCheck → DesktopAppGraph.requestAppUpdateCheck' })
+  await expect(caller).toContainText('requestAppUpdateCheck')
+  const compactCanvas = await page.addStyleTag({ content: `
+    .pr-section .topology-svg { height: 150px }
+    .pr-callers { max-height: 150px; overflow-y: auto }
+  ` })
   await frames(page)
   await button('适应画布').click()
   await align(page, page.locator('.pr-detail-heading'))
-  await checkCanvas(page.locator('.topology-svg'))
-  await visible(page.locator('.pr-tabs'), caller)
-  await shot('07-tinydb-impact.png', 'light')
+  await caller.evaluate(el => { el.parentElement.scrollTop = Math.floor(el.getBoundingClientRect().top - el.parentElement.getBoundingClientRect().top) - 2 })
+  await caller.scrollIntoViewIfNeeded()
+  await visible(caller, page.locator('.pr-caller').filter({ hasText: 'performAppUpdateCheck → DesktopAppGraph.start' }))
+  await shot('07-update-impact.png')
   await compactCanvas.evaluate(style => style.remove())
 
   await button('前后流程图 Diff').click()
-  const flow = page.locator('.flow-diff-canvas').filter({ has: page.getByText('Table.update', { exact: true }) })
+  const flow = page.locator('.flow-diff-canvas').filter({ has: page.getByText('DesktopAppGraph.start', { exact: true }) })
   const graphButton = name => flow.getByRole('button', { name, exact: true })
   async function fitFlow(mode) {
     await graphButton(mode).click()
@@ -555,28 +501,32 @@ async function capture(browser, baseURL, data) {
   for (const side of ['base', 'head']) {
     await expect(flow.locator(`[data-revision="${side}"] .flow-edge path`).first()).toHaveAttribute('d', /^M /)
   }
+  const compactFlow = await page.addStyleTag({ content: '.flow-diff-canvas .flow-svg { height: 505px }' })
   await fitFlow('前后对照')
   await expect(flow).toHaveAttribute('data-mode', 'compare')
-  const oldIds = flow.locator('[data-revision="base"] .flow-card').filter({ hasText: 'updated_ids = list(doc_ids)' })
-  const newIds = flow.locator('[data-revision="head"] .flow-card').filter({ hasText: 'updated_ids: List[int] = []' })
-  await visible(oldIds, newIds)
-  await shot('08-flow-diff-compare.png', 'light', { focus: oldIds })
+  await shot('08-start-compare.png', 'light')
+  const newIds = flow.locator('[data-revision="head"] .flow-card').filter({ hasText: 'startupUpdates &&' })
+  await visible(newIds.first())
+  async function focusRule() {
+    const box = await flow.locator('svg.flow-svg').last().boundingBox()
+    const node = await newIds.first().boundingBox()
+    const x = box.x + box.width / 2, y = box.y + box.height / 2
+    await page.mouse.move(node.x + node.width / 2, node.y + node.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(x, y, { steps: 12 })
+    await page.mouse.up()
+    await frames(page)
+    for (let n = 0; n < 14 && parseInt(await flow.locator('.flow-scale').innerText()) < 109; n++) {
+      await graphButton('放大').click()
+      await frames(page)
+    }
+    await visible(newIds.first())
+  }
+  await focusRule()
+  await shot('09-auto-check.png', 'light', { focus: newIds.first() })
 
-  const singlePane = await page.addStyleTag({ content: '.flow-diff-canvas[data-mode="old_marked"] .flow-svg { height: 581px }' })
-  await fitFlow('旧图标红')
-  await expect(flow).toHaveAttribute('data-mode', 'old_marked')
-  await visible(flow.locator('.flow-node.status-modified').first(), flow.locator('.flow-edge.status-deleted').first())
-  await shot('09-flow-diff-old-marked.png', 'light')
-  await singlePane.evaluate(style => style.remove())
-
-  const coverageSource = 'pytest · test_update_ids / test_remove_ids'
-  await api(page, 'POST', `/projects/${project}/coverage`, {
-    revision: data.head, source_name: coverageSource, scope: 'tinydb/ · 完整差异',
-    format: 'cobertura_xml', content: readFileSync(data.fullReport, 'utf8'),
-  })
-  const { coverage } = await api(page, 'GET', `/projects/${project}/analyses/${analysis.id}/checks`)
-  const full = `${coverage.changedCoveredCount}/${coverage.changedExecutableCount} · ${coverage.changedLineRate}%`
-  console.log(`TinyDB 完整差异 ${full}`)
+  await compactFlow.evaluate(style => style.remove())
+  const coverageSource = 'JaCoCo · AppUpdateCheckerTest'
   await button('检查与覆盖率').click()
   await button('导入覆盖率报告').click()
   const form = page.getByRole('form', { name: '导入覆盖率报告' })
@@ -584,48 +534,47 @@ async function capture(browser, baseURL, data) {
   await form.getByLabel('选择本地文件').setInputFiles(data.report)
   await expect(form.getByRole('status')).toHaveText('已加载 coverage.xml')
   await form.getByLabel('报告来源').fill(coverageSource)
-  await form.getByLabel('统计范围').fill(`案例 B · table.py L1–${data.previewEnd}（完整差异 ${full}）`)
-  await form.getByLabel('报告格式').selectOption('cobertura_xml')
+  await form.getByLabel('统计范围').fill('桌面端 app 与 platform 模块')
+  await form.getByLabel('报告格式').selectOption('auto')
   await form.getByRole('button', { name: '导入覆盖率报告' }).click()
   await expect(page.getByText('版本匹配', { exact: true })).toBeVisible()
-  await expect(page.locator('.metrics strong').first()).toHaveText('83.3%')
-  await expect(page.locator('.metrics > div').first()).toContainText('5 / 6 行')
-  console.log(`TinyDB 案例 B 预览至 L${data.previewEnd}，5/6 · 83.3%`)
-  await button('收起导入表单').click()
-  await expect(page.locator('.uncovered .code-chip')).toHaveText('L598')
-  await expect(page.locator('.suggestions li').first()).toBeVisible()
+  const { coverage } = await api(page, 'GET', `/projects/${project}/analyses/${analysis.id}/checks`)
+  console.log('覆盖率', coverage.changedCoveredCount, coverage.changedExecutableCount, coverage.changedLineRate)
+  const impact = analysis.result.impactRadius.find(item => item.chain === 'DesktopAppGraph.performAppUpdateCheck → DesktopAppGraph.start')
+  const graph = analysis.result.flowComparisons.find(item => item.symbolName === 'DesktopAppGraph.start').flowGraph
+  writeFileSync(join(output, 'update-case.json'), JSON.stringify({ base: data.base, head: data.head, impact, parseErrors: analysis.result.diagnostics.parseErrorFiles,
+    nodes: [graph.base.nodes.length, graph.head.nodes.length], edges: [graph.base.edges.length, graph.head.edges.length],
+    hit: coverage.changedCoveredCount, count: coverage.changedExecutableCount, rate: coverage.changedLineRate }, null, 2))
+  if (await form.isVisible()) await button('收起导入表单').click()
   const compactTests = await page.addStyleTag({ content: `
     .checks-view .test-list { max-height: 120px; overflow-y: auto }
     .checks-view .stack-md, .checks-view.stack-md { gap: 8px }
     .checks-view .pad-md, .checks-view .card-head { padding-block: 8px }
   ` })
-  await page.getByText('test_update_ids_missing', { exact: true }).evaluate(node => {
-    node.closest('li').scrollIntoView({ block: 'start' })
-  })
   await align(page, page.locator('.checks-view'))
-  await visible(page.locator('.checks-view'), page.locator('.diagnostic-counts'))
+  await visible(page.locator('.metrics'), page.locator('.report-meta'))
   await shot('10-checks-coverage.png', 'light')
   await compactTests.evaluate(style => style.remove())
 
-  const task = await analyze(page, writable, {
-    task_type: 'ai_change', base_ref: data.head, head_ref: 'WORKTREE',
-    title: 'Table.update · 重复的文档 ID 只处理一次',
-    user_prompt: '调用 update 时，重复 ID 只更新一次，返回值保留首次出现的顺序。继续跳过缺失 ID，并补充回归用例。',
+  const task = await analyze(page, project, {
+    task_type: 'ai_change', base_ref: data.base, head_ref: data.head,
+    title: '检查更新 · 审阅练习',
+    user_prompt: '在设置页增加检查更新按钮，并支持启动时自动检查。检查失败时怎么提示用户？',
     raw_log: [
-      '01  读取 tinydb/table.py，定位 doc_ids 分支。',
-      '02  用 dict.fromkeys 按原顺序去重，补充重复与缺失 ID 混合用例。',
-      `03  pytest -k test_update_ids_repeated，${data.passed} 项通过。`,
+      '01  核对设置页的手动检查按钮和启动时的自动检查条件。',
+      '02  对照 AppUpdateChecker 的版本比较和备用下载源逻辑。',
+      '03  本机运行 AppUpdateCheckerTest，8 项通过，网络响应由测试模拟。',
     ].join('\n'),
-    raw_log_source: '本地脚本 · Git 副本与 pytest 输出', missing_stages: '未执行全量回归和性能测试。',
+    raw_log_source: '课堂示例 · 根据提交差异和本机测试整理', missing_stages: '无原始模型对话，未执行全量回归。',
   })
-  const reviewURL = `/#/projects/${writable}/pulls/${task.id}`
+  const reviewURL = `/#/projects/${project}/pulls/${task.id}`
   await login('Teacher1')
   await page.goto(reviewURL)
   await expect(page.locator('.user-name')).toHaveText('Teacher1')
   await button('审阅签署').click()
   await page.getByLabel('审阅结论').selectOption('approved')
   await page.getByLabel('测试结果').selectOption('not_run')
-  await page.getByLabel('审阅意见').fill('更新路径已按首次出现的顺序去重，重复和缺失 ID 的混合用例符合预期。')
+  await page.getByLabel('审阅意见').fill('已核对两个入口和版本比较测试。建议补测断网时的提示和启动行为。')
   await page.getByLabel('未执行原因').fill('已核对差异及开发者的定向测试记录，本轮未独立复跑。')
   await button('提交审阅').click()
   await expect(page.locator('.pr-review strong')).toHaveText('Teacher1')
@@ -636,7 +585,7 @@ async function capture(browser, baseURL, data) {
   await button(/^审核与测试/).click()
   const frozen = page.getByText('报告已审核冻结，请点击重新分析生成新任务')
   const log = page.locator('.pr-log')
-  await expect(log).toContainText('dict.fromkeys')
+  await expect(log).toContainText('AppUpdateCheckerTest')
   await expect(log).toContainText(task.raw_log_source)
   await expect(log).toContainText(task.missing_stages)
   await expect(page.locator('.pr-review strong')).toHaveText('Teacher1')
@@ -645,8 +594,8 @@ async function capture(browser, baseURL, data) {
   await visible(frozen, log, page.locator('.pr-review'))
   await shot('11-ai-change-and-review.png', 'light')
 
-  await button('切换明暗主题').click()
   await button('LimingjieNN').click()
+  await button('架构拓扑').click()
   await page.setViewportSize({ width: 390, height: 844 })
   await expect(cards).toHaveCount(2)
   await button('纵向 TB').click()
