@@ -243,7 +243,7 @@ function hideLight(event: PointerEvent) {
   isolation: isolate;
   display: flex;
   flex: 1;
-  min-height: calc(100dvh - 48px);
+  min-height: calc(100dvh - var(--auth-topbar-h, 52px));
   min-width: 0;
   width: 100%;
   padding: clamp(24px, 5dvh, 64px) clamp(24px, 5vw, 76px);

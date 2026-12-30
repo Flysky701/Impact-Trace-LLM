@@ -125,7 +125,7 @@ onUnmounted(() => observer?.disconnect())
         <div v-if="error" class="login-error" role="alert">
           <UiIcon name="alert" :size="18" />
           <span>{{ error }}</span>
-          <button type="button" aria-label="关闭错误提示" @click="emit('clearError')">
+          <button type="button" aria-label="关闭提示" @click="emit('clearError')">
             <UiIcon name="close" :size="18" />
           </button>
         </div>
@@ -360,8 +360,8 @@ onUnmounted(() => observer?.disconnect())
   align-items: center;
   position: relative;
   isolation: isolate;
-  min-height: 100vh;
-  min-height: 100svh;
+  min-height: calc(100vh - var(--auth-topbar-h, 52px));
+  min-height: calc(100svh - var(--auth-topbar-h, 52px));
   padding: 44px 20px 28px;
   background:
     radial-gradient(ellipse 54% 54% at 50% -12%, rgba(var(--beam), .19), transparent),
@@ -504,7 +504,7 @@ onUnmounted(() => observer?.disconnect())
 @keyframes float { 50% { transform: translateY(5px); } }
 
 .story-width { width: min(1160px, 92%); margin-inline: auto; }
-.capabilities { padding-block: clamp(65px, 8vw, 120px); outline: none; }
+.capabilities { padding-block: clamp(65px, 8vw, 120px); scroll-margin-top: var(--auth-topbar-h, 52px); outline: none; }
 .capabilities .eyebrow { margin-bottom: 14px; color: var(--accent); font-weight: 600; }
 .bento {
   display: grid;

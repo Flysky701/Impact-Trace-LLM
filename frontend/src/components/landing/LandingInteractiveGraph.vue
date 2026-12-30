@@ -504,7 +504,7 @@ onUnmounted(() => {
   --on-action: #fff;
   --danger: #b91c1c;
   flex: 1;
-  min-height: calc(100dvh - 48px);
+  min-height: calc(100dvh - var(--auth-topbar-h, 52px));
   min-width: 0;
   width: 100%;
   position: relative;

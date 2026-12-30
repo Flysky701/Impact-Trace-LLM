@@ -122,7 +122,7 @@ watch([reducedMotion, hovering, focused], ([reduce, hover, focus], _, onCleanup)
           <div v-if="error" class="login-error" role="alert">
             <UiIcon name="alert" />
             <span>{{ error }}</span>
-            <button type="button" aria-label="关闭错误提示" @click="emit('clearError')"><UiIcon name="close" /></button>
+            <button type="button" aria-label="关闭提示" @click="emit('clearError')"><UiIcon name="close" /></button>
           </div>
           <button type="submit" :disabled="loading" :aria-busy="props.loading">{{ loading ? '登录中…' : '登录' }}</button>
           <p class="access-note"><UiIcon name="shield-check" />按角色权限访问代码仓库</p>
@@ -257,7 +257,7 @@ watch([reducedMotion, hovering, focused], ([reduce, hover, focus], _, onCleanup)
   container-type: inline-size;
   display: grid;
   place-items: center;
-  min-height: calc(100dvh - 48px);
+  min-height: calc(100dvh - var(--auth-topbar-h, 52px));
   padding: 20px clamp(12px, 2.3vw, 36px);
   background: var(--canvas);
   color: var(--ink);
@@ -598,7 +598,7 @@ h2 svg { color: var(--blue); }
   .bento-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: auto repeat(2, minmax(252px, auto)) auto; gap: 14px; }
   .brand { grid-column: 1 / -1; min-height: 302px; }
   .login, .flow, .coverage { grid-column: span 1; }
-  .login { padding: 26px; }
+  .login { padding: 26px; align-items: start; }
   .layers-art { max-width: 360px; right: 1%; }
   .metrics { grid-template-columns: 1fr; padding: 0 24px; }
   .metrics > div { grid-template-columns: 1fr 1.2fr; align-items: center; padding: 17px 0; }

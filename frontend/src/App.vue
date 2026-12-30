@@ -10,6 +10,10 @@ import AdminAccessModal from './components/AdminAccessModal.vue'
 import CodeExplorerView from './components/CodeExplorerView.vue'
 import ContextDrawer from './components/ContextDrawer.vue'
 import GitWorkspaceView from './components/GitWorkspaceView.vue'
+import LandingAppleScroll from './components/landing/LandingAppleScroll.vue'
+import LandingBentoGrid from './components/landing/LandingBentoGrid.vue'
+import LandingHeroFlow from './components/landing/LandingHeroFlow.vue'
+import LandingInteractiveGraph from './components/landing/LandingInteractiveGraph.vue'
 import LlmSettingsModal from './components/LlmSettingsModal.vue'
 import OverviewView from './components/OverviewView.vue'
 import ReviewView from './components/ReviewView.vue'
@@ -45,6 +49,26 @@ function toggleTheme() {
   theme.value = theme.value === 'light' ? 'dark' : 'light'
   document.documentElement.dataset.theme = theme.value
   try { localStorage.setItem(themeKey, theme.value) } catch {}
+}
+
+type LandingStyle = 'v1' | 'v2' | 'v3' | 'v4'
+const landingStyleKey = 'impacttrace-landing-style'
+const landingOptions = [
+  { id: 'v1', label: '方案 1 · 双栏光轨', component: LandingHeroFlow },
+  { id: 'v2', label: '方案 2 · 苹果滚动', component: LandingAppleScroll },
+  { id: 'v3', label: '方案 3 · 交互星图', component: LandingInteractiveGraph },
+  { id: 'v4', label: '方案 4 · Bento 网格', component: LandingBentoGrid },
+] as const
+const landingStyle = ref<LandingStyle>('v1')
+try {
+  const saved = localStorage.getItem(landingStyleKey)
+  landingStyle.value = landingOptions.find(option => option.id === saved)?.id ?? 'v1'
+} catch {}
+const activeLanding = computed(() => landingOptions.find(option => option.id === landingStyle.value)!.component)
+
+function selectLandingStyle(next: LandingStyle) {
+  landingStyle.value = next
+  try { localStorage.setItem(landingStyleKey, next) } catch {}
 }
 
 function updateBackToTop() { showBackToTop.value = window.scrollY > 180 }
@@ -577,8 +601,14 @@ onMounted(async () => {
     <div class="shell" :inert="mobileSidebarOpen">
       <header v-if="restoring || !user" class="auth-topbar">
         <a class="logo" href="/" aria-label="ImpactTrace"><span class="logo-mark">IT</span><span class="logo-text">ImpactTrace</span></a>
+        <nav v-if="!restoring" class="landing-switcher" aria-label="首页风格预览">
+          <button v-for="option in landingOptions" :key="option.id" type="button" class="landing-pill"
+            :class="{ active: landingStyle === option.id }" :aria-pressed="landingStyle === option.id"
+            @click="selectLandingStyle(option.id)">{{ option.label }}</button>
+        </nav>
         <button type="button" class="theme-toggle" aria-label="切换明暗主题" @click="toggleTheme">
-          <UiIcon :name="theme === 'light' ? 'moon' : 'sun'" />
+          <UiIcon :name="theme === 'light' ? 'moon' : 'sun'" :size="14" />
+          <span>{{ theme === 'light' ? '深色' : '浅色' }}</span>
         </button>
       </header>
       <header v-else class="workspace-topbar">
@@ -629,21 +659,28 @@ onMounted(async () => {
         <button class="btn btn-primary btn-sm" :disabled="loading">保存</button>
       </form>
 
-      <div v-if="error" class="container workspace-alert">
+      <div v-if="error && (user || restoring)" class="container workspace-alert">
         <div class="alert-bar err" role="alert">
           <span class="icon-label"><UiIcon name="alert" />{{ error }}</span>
           <button type="button" class="icon-close" aria-label="关闭提示" @click="error = ''"><UiIcon name="close" /></button>
         </div>
       </div>
       <div v-if="restoring" class="empty-box large" role="status">加载中…</div>
-      <main v-else-if="!user" class="auth-wrap">
-        <form class="card auth-card" @submit.prevent="login">
-          <h1 class="auth-title">登录代码审阅工作台</h1>
-          <label>用户名<input v-model="username" name="username" autocomplete="username" required maxlength="80" /></label>
-          <label>密码<input v-model="password" name="password" type="password" autocomplete="current-password" required maxlength="256" /></label>
-          <button class="btn btn-primary btn-block" :disabled="loading">{{ loading ? '登录中…' : '登录' }}</button>
-        </form>
-      </main>
+      <div v-else-if="!user" class="auth-stage">
+        <Transition name="landing-fade" mode="out-in">
+          <component
+            :is="activeLanding"
+            :key="landingStyle"
+            v-model:username="username"
+            v-model:password="password"
+            :loading="loading"
+            :error="error"
+            :theme="theme"
+            @submit="login"
+            @clear-error="error = ''"
+          />
+        </Transition>
+      </div>
       <template v-else>
         <div v-if="showForm && canCreate" class="container workspace-alert">
           <form class="card form-panel" @submit.prevent="saveProject(false)">
