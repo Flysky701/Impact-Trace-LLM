@@ -1,10 +1,9 @@
-"""用已有验收快照离线生成《Impact-Trace-LLM》答辩材料。
-
-在 ppt-venv 中运行 python -B scripts/build_presentation.py。无需启动服务或调用模型。
-与 JSON 无关的截图读数、源码行含义及实验结论见各页备注中的来源。
+"""本地重建 14 页汇报和配套讲稿。入口只写 3 张 v2 配图、PPTX 和 Markdown。
+运行 python -B scripts/build_presentation.py。验收 JSON 仅写标准输出。
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -15,1062 +14,1279 @@ from dataclasses import dataclass
 from functools import lru_cache
 from itertools import combinations
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+from zipfile import ZipFile, ZIP_DEFLATED, ZipInfo
 
-import matplotlib as mpl
-
-mpl.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.font_manager import FontProperties
-from matplotlib.patches import FancyBboxPatch, Rectangle
-from matplotlib.text import Text
-from PIL import Image, ImageFont, ImageStat
+from fontTools.ttLib import TTFont
+from PIL import Image, ImageDraw, ImageFont, ImageStat
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE, MSO_SHAPE_TYPE
 from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
-from pptx.oxml.xmlchemy import OxmlElement
 from pptx.oxml.ns import qn
+from pptx.oxml.xmlchemy import OxmlElement
 from pptx.util import Inches, Pt
 
 ROOT = Path(__file__).resolve().parents[1]
 REPORTS = ROOT / "reports"
 ASSETS = REPORTS / "generated/ppt-assets"
-CHARTS, SHOTS = ASSETS / "charts", ASSETS / "screenshots"
+CHARTS, SHOTS = ASSETS / "charts-v2", ASSETS / "screenshots-v2"
 PPT = REPORTS / "Impact-Trace-LLM-项目汇报.pptx"
 SCRIPT = REPORTS / "Impact-Trace-LLM-汇报讲稿.md"
+ARCH, COV, PERF = "arch-diagram.png", "coverage-chart.png", "benchmark-chart.png"
 DPI = 300
-CHART_SIZES = {"arch-diagram.png": (12, 6.8), "coverage-chart.png": (8.4, 5.2),
-               "benchmark-chart.png": (12.2, 4.2)}
-W, H, M = 13.333, 7.5, 0.48
-CW = W - 2 * M
-NAVY, SLATE, STEEL = "#0F172A", "#1E293B", "#334155"
-BLUE, CYAN, RED, GREEN, AMBER = "#2563EB", "#0891B2", "#DC2626", "#059669", "#D97706"
-WHITE, PAPER, BORDER, MUTED = "#FFFFFF", "#F8FAFC", "#E2E8F0", "#52647C"
-SKY, AQUA, LIGHT = "#3B82F6", "#22D3EE", "#CBD5E1"
-TINT = {BLUE: "#EFF6FF", CYAN: "#ECFEFF", GREEN: "#ECFDF5",
-        AMBER: "#FFFBEB", RED: "#FEF2F2", STEEL: "#F1F5F9"}
-
-FONT_DIR = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
-REGULAR, BOLD = FONT_DIR / "msyh.ttc", FONT_DIR / "msyhbd.ttc"
-if not REGULAR.is_file():
-    REGULAR = BOLD = FONT_DIR / "simhei.ttf"
+CHART_SIZES = {ARCH: (2352, 1740), COV: (1875, 870), PERF: (2970, 870)}
+W, H, M = 13.333, 7.5, .40
+CW = W - 2*M
+INK, TEXT, GRAY = "#0F172A", "#334155", "#475D76"
+WHITE, PAPER, LINE = "#FFFFFF", "#F8FAFC", "#E2E8F0"
+BLUE, TEAL, RED = "#1859CC", "#007E80", "#C8273B"
+BLACK, DARK, EDGE = "#0A0D12", "#131822", "#243042"
+SKY, CYAN, SILVER = "#60A5FA", "#22D3EE", "#C8D5E5"
+FONTS = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+REG, BOLD = FONTS / "msyh.ttc", FONTS / "msyhbd.ttc"
+if not REG.exists():
+    REG = BOLD = FONTS / "simhei.ttf"
 if not BOLD.exists():
-    BOLD = REGULAR
-FONT_NAME = "Microsoft YaHei" if REGULAR.name == "msyh.ttc" else "SimHei"
-mpl.rcParams.update({"font.family": "sans-serif", "font.sans-serif": ["Microsoft YaHei", "SimHei"],
-                     "axes.unicode_minus": False, "text.parse_math": False, "savefig.dpi": DPI})
-GLYPH_WARNINGS = []
+    BOLD = REG
+FACE = "Microsoft YaHei" if REG.name == "msyh.ttc" else "SimHei"
+SHOTS_BY_ID = dict(enumerate((
+    "01-landing-hero-dark", "02-limingjie-desktop-topology",
+    "03-limingjie-desktop-drilldown", "04-limingjie-room-er",
+    "05-limingjie-nn-and-chat", "06-rbac-admin-modal", "07-tinydb-impact",
+    "08-flow-diff-compare", "09-flow-diff-old-marked", "10-checks-coverage",
+    "11-ai-change-and-review", "12-mobile-responsive"), 1))
+IMAGES = {1: [1], 3: [ARCH], 6: [1, 2], 7: [3, 4], 8: [5], 9: [6],
+          10: [7], 11: [8, 9], 12: [10, 11], 13: [COV, PERF, 12]}
+DEMO = range(6, 13)
+PRODUCT = "Impact-Trace-LLM"
+SUBTITLE = "基于 LLM 与代码知识图谱的软件变更影响与 Git 审阅平台"
+DEPLOY = "docker compose up -d --build"
+REPO_URL = "github.com/Flysky701/Impact-Trace-LLM"
+PASSWORD = "123456"
 
 
-def read_json(path):
+def source(key):
+    return SHOTS / (SHOTS_BY_ID[key]+".png") if isinstance(key, int) else CHARTS / key
+
+
+def require(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def read(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-def require(ok, message):
-    if not ok:
-        raise ValueError(message)
+def same(actual, expected, field):
+    require(actual == expected, f"{field} 实测 {actual!r}，预期 {expected!r}")
+
+
+def frac(metric):
+    return f"{metric['covered']:,} / {metric['total']:,}"
 
 
 class Evidence:
-    """让图、页、备注和讲稿共享同一组数字，拒绝与固定截图不符的案例。"""
+    """展示值只取自输入快照。固定预期用于阻止新统计与旧截图混用。"""
 
     def __init__(self):
-        self.gate = g = read_json(ASSETS / "coverage-gate.json")
-        self.bench = b = read_json(ASSETS / "tinydb-benchmark.json")
-        self.ci = ci = read_json(ROOT / "tmp/chapter5-completion/metrics.json")
-        self.limit = g["thresholds"]["lines"]
-        self.rates = [g[k]["lines"]["pct"] for k in ("backend", "frontend")]
-        require(g["passed"] and min(self.rates) >= self.limit and g["thresholds"]["branches"] is None,
-                "行覆盖率门禁与讲稿不一致")
-        # 门禁 JSON 不含用例数量。取验收表中与该报告对应的两行。
-        evidence = (ROOT / "docs/verification-evidence.md").read_text(encoding="utf-8")
-        self.passed = []
-        for key, folder in (("backend", "backend/"), ("frontend", "frontend/")):
-            row = next(r for r in evidence.splitlines() if r.startswith(f"| `{folder}`") and " passed" in r)
-            self.passed.append(int(re.search(r"(\d+) passed", row)[1]))
-            for metric in ("lines", "branches"):
-                d = g[key][metric]
-                require(f"{d['pct']:.2f}%" in row and f"{d['covered']:,} / {d['total']:,}" in row,
-                        f"{folder} 的覆盖率门禁与验收表不一致")
-        self.test_files = int(re.search(r"(\d+) 个测试文件", row)[1])
-        self.base, self.head = (b["case"][k][:8] for k in ("baseSha", "headSha"))
-        require((self.base, self.head) == ("8a2dc204", "76d21d26"), "提交与实机截图不匹配")
+        self.metrics = m = read(ASSETS/"final-metrics.json")
+        gate = read(ASSETS/"coverage-gate.json")
+        self.limit = gate["thresholds"]["lines"]
+        same(m["thresholds"], gate["thresholds"], "门禁")
+        same((gate["passed"], m["coverage_gate_passed"], self.limit, gate["thresholds"]["branches"]),
+             (True, True, 75.0, None), "课程行覆盖率门禁")
+        self.sides = [m["backend"], m["frontend"]]
+        for side, expected in zip(("backend", "frontend"), (
+                (288, 18, 4089, 4313, 94.81, 1620, 1842, 87.95),
+                (156, 11, 2648, 2756, 96.08, 3415, 3926, 86.98))):
+            z = m[side]
+            values = [z["tests_passed"], z["test_files"]]
+            require(z["passed"] and gate[side]["passed"] and z["tests_failed"] == 0, side)
+            for k in ("tests_passed", "test_files", "tests_failed"):
+                same(z[k], m[f"{side}_{k}"], side+k)
+            for k in ("lines", "branches"):
+                metric = z[k]
+                same(metric, gate[side][k], side+k)
+                same(round(100*metric["covered"]/metric["total"], 2), metric["pct"], k)
+                values.extend(metric[a] for a in ("covered", "total", "pct"))
+            same(tuple(values), expected, side)
+        self.passed, self.files = m["total_tests_passed"], m["total_test_files"]
+        for field in ("tests_passed", "tests_failed", "test_files"):
+            same(sum(side[field] for side in self.sides), m["total_"+field], field)
+        same((self.passed, self.files, m["total_tests_failed"]), (444, 29, 0), "测试汇总")
+        self.bl, self.fl = (s["lines"]["pct"] for s in self.sides)
+        self.bb, self.fb = (s["branches"]["pct"] for s in self.sides)
+        self.gaps = [round(r-self.limit, 2) for r in (self.bl, self.fl)]
+        same(self.gaps, [19.81, 21.08], "门禁余量")
+
+        repos = read(ASSETS/"demo-repos-stats.json")
+        self.desktop, self.nn = a, n = repos["LimingjieDesktop"], repos["LimingjieNN"]
+        for r, row in ((a, ("kotlin", "6271e88f", 392, 324, 109456, 6, 28, 7141.74)),
+                       (n, ("python", "6dc79e80", 40, 9, 15789, 2, 11, 1388.53))):
+            same(tuple(r[k] for k in ("language", "short_sha_8", "files", "test_files", "lines",
+                                      "l1_module_count", "l2_subdomain_count", "build_time_ms")),
+                 row, r["repo_name"])
+            same(r["commit"][:8], r["short_sha_8"], "演示版本")
+            same(len(r["l1_modules"]), r["l1_module_count"], "模块")
+            same(sum(len(t) for t in r["l2_subdomains_by_module"].values()), r["l2_subdomain_count"], "子域")
+        self.deps = n["dependency_edges"]["file_dependency_pairs"]
+        self.tables, self.keys = a["room_table_count"], a["room_foreign_key_count"]
+        same((a["l3_node_count"], self.tables, self.keys, self.deps), (181, 10, 9, 195), "ER 与依赖")
+        same((len(a["data_graph"]["tables"]), a["data_graph"]["foreign_key_count"]),
+             (self.tables, self.keys), "Room")
+        self.account = next(t["subtitle"] for t in a["data_graph"]["tables"] if t["title"] == "账号管理表")
+        same(self.account, "accounts", "主表")
+        self.hub = next(t for t in a["l1_modules"] if t["id"] == "desktop:app")
+        self.hub_name = self.hub["title"]
+        same(self.hub_name, "桌面界面与总控中枢", "下钻入口")
+        self.ds, self.ns = (r["build_time_ms"]/1000 for r in (a, n))
+        # 口头规模按千行截取，精确行数始终同时给出。
+        self.dw, self.nw = (f"{r['lines']//1000/10:.1f}" for r in (a, n))
+        self.dsha, self.nsha = (r["short_sha_8"] for r in (a, n))
+
+        self.bench = b = read(ASSETS/"tinydb-benchmark.json")
+        self.base, self.head = (b["case"][s][:8] for s in ("baseSha", "headSha"))
         self.pair = f"{self.base} → {self.head}"
-        self.diag, self.tests = b["diagnostics"], b["existingTestsSummary"]
-        self.calls = self.diag["unresolvedCallCount"]
-        self.graphs = {k: b["flowComparisons"][k]["flowGraph"]
-                       for k in ("Table.update", "Table.upsert", "Table.remove")}
-        self.ambiguous = self.graphs["Table.update"]["ambiguousCount"]
+        self.pr = re.search(r"#\d+", b["case"]["name"])[0]
+        same((self.base, self.head, self.pr), ("8a2dc204", "76d21d26", "#616"), "TinyDB B")
+        self.head_metrics = b["case"]["headMetrics"]
+        same(self.head_metrics, b["topologySummary"]["stats"], "TinyDB 新版规模")
         self.impact, = b["impactRadius"]
-        i = self.impact
-        require(i["chain"] == "Table.update → Table.upsert" and i["distance"] == 1
-                and i["alsoChanged"] and i["revision"] == "head"
-                and not b["assertions"]["hasUpdateToUpdateMultiple"]
-                and all(x["hasEdgeChanges"] for x in self.graphs.values())
-                and not self.diag["parseErrorFiles"] and not self.diag["skippedFiles"]
-                and not self.diag["truncated"], "案例 B 的证据边界已改变")
-        require(len(b["existingTests"]) == self.tests["total"] and b["assertions"]["allFiveRegressionTestsDetected"]
-                and all(t["status"] == "not_run" for t in b["existingTests"]), "测试线索与案例不一致")
-        # 导入后的 Cobertura 实测值仅见 07-checks-coverage.png，基准 JSON 是导入前。
-        self.missing = 598
-        self.changed = f"{5 / 6:.1%}"
-        require(self.missing in b["changedHeadLines"]["tinydb/table.py"]
-                and b["coverageBaseline"]["status"] == "not_imported", "检查导入前后口径")
-        t = b["timingsMs"]
-        self.ms = [t[k] for k in ("parseBaseMs", "parseHeadMs", "topologyBuildMs",
-                                  "analyzeChangeMs", "exportTotalMs")]
-        self.parse, self.core, self.total = t["parseTotalMs"], sum(self.ms[:4]), sum(self.ms)
-        require(round(sum(self.ms[:2]), 2) == self.parse and self.core < 2200
-                and round(t["exportJsonMs"] + t["exportMarkdownMs"], 2) == self.ms[-1]
-                and b["assertions"]["redactionVerified"], "基准计时或脱敏校验与材料不符")
-        self.stages = [[ci[k]["seconds"][s] for s in ("clean_install", "compile", "test", "package")]
-                       for k in ("clean", "repeat")]
-        self.clean, self.repeat = map(sum, self.stages)
-        self.saved = (self.clean - self.repeat) * 100 / self.clean
-        self.zip_size = ci["clean"]["zip_bytes"]
-        require(all(ci["clean"][k] == ci["repeat"][k] for k in ("files", "zip_bytes", "zip_sha256"))
-                and len(ci["clean"]["files"]) == 3, "两轮构建产物不一致")
-        self.ci_tests = int(re.search(r"两轮各\s*(\d+)\s*项", ci["build_summary"])[1])
+        self.chain = self.impact["chain"]
+        anchor = self.impact["anchor"]
+        self.location = f"{anchor['path']}:L{anchor['line']}-L{anchor['end']}"
+        same((self.chain, self.impact["alsoChanged"], self.impact["distance"], self.location, anchor["revision"]),
+             ("Table.update → Table.upsert", True, 1, "tinydb/table.py:L566-L606", "head"), "反向传播")
+        checks = b["assertions"]
+        require(checks["hasUpdateToUpsert"] and checks["updateToUpsertAlsoChanged"]
+                and not checks["hasUpdateToUpdateMultiple"] and not checks["updateMultipleCallsTableUpdateInSource"]
+                and "dict.update" in b["verificationNotes"]["updateToUpdateMultiple"]
+                and checks["allFiveRegressionTestsDetected"] and checks["redactionVerified"], "案例断言")
+        self.tests = t = b["existingTestsSummary"]
+        same((t["total"], t["changedTestCount"], t["staticCallTestCount"]), (25, 5, 20), "静态线索")
+        same(len(b["existingTests"]), len(t["changedTests"])+len(t["staticCallTests"]), "测试分组")
+        same(len(b["existingTests"]), t["total"], "测试条目")
+        self.graphs = {}
+        for method, values in (("update", (19, 20, 21, 22)), ("upsert", (13, 11, 16, 13)),
+                               ("remove", (13, 14, 14, 15))):
+            g = b["flowComparisons"]["Table."+method]["flowGraph"]
+            self.graphs[method] = tuple(g[k+"Count"] for k in ("baseNode", "headNode", "baseEdge", "headEdge"))
+            same(self.graphs[method], values, method)
+        self.times = tm = b["timingsMs"]
+        same(round(tm["parseBaseMs"]+tm["parseHeadMs"], 2), tm["parseTotalMs"], "解析")
+        same(round(tm["exportJsonMs"]+tm["exportMarkdownMs"], 2), tm["exportTotalMs"], "离线导出")
+        self.stages = [tm[k] for k in ("parseTotalMs", "topologyBuildMs", "analyzeChangeMs", "exportTotalMs")]
+        self.core, self.total = round(sum(self.stages[:3]), 2), round(sum(self.stages), 2)
+        same(self.stages + [self.core, self.total], [879.99, 394.26, 860.07, 71.80, 2134.32, 2206.12], "毫秒")
+        self.ci = ci = read(ROOT/"tmp/chapter5-completion/metrics.json")
+        phases = ("clean_install", "compile", "test", "package")
+        self.builds = [[ci[k]["seconds"][s] for s in phases] for k in ("clean", "repeat")]
+        same(self.builds, [[4.138, 5.571, 3.901, .016], [0, 5.256, 4.052, .016]], "独立 CI")
+        self.clean, self.repeat = [round(sum(row), 3) for row in self.builds]
+        self.saved = round(100*(self.clean-self.repeat)/self.clean, 1)
+        self.zip_size, self.dist = ci["clean"]["zip_bytes"], len(ci["clean"]["files"])
+        same((self.clean, self.repeat, self.saved, self.zip_size, self.dist),
+             (13.626, 9.324, 31.6, 135008, 3), "构建产物")
+        for k in ("zip_sha256", "zip_bytes", "files"):
+            same(ci["clean"][k], ci["repeat"][k], k)
+        require(all(re.fullmatch("[0-9a-f]{64}", x) for x in
+                    [ci["clean"]["zip_sha256"], *ci["clean"]["files"].values()]), "SHA-256")
+
+        # 其余读数是实机画面和项目文档的事实，基准 JSON 记录的是导入前状态。
+        readme = (ROOT/"README.md").read_text(encoding="utf-8-sig")
+        self.business, self.routes = map(int, re.search(r"(\d+) 张业务表、(\d+) 个 API 路由", readme).groups())
+        same((self.business, self.routes), (14, 61), "系统规模")
+        capture = (ROOT/"scripts/capture_ppt_screenshots.mjs").read_text(encoding="utf-8")
+        self.path = re.search(r"const source = '(src/[^']+/critic.py)'", capture)[1]
+        self.end = int(re.search(r"assert.equal\(previewEnd, (\d+)\)", capture)[1])
+        self.missing = int(re.search(r"uncovered .*?toHaveText\('L(\d+)'\)", capture)[1])
+        self.hit, self.count = map(int, re.search(r"toContainText\('(\d+) / (\d+) 行'\)", capture).groups())
+        self.changed = f"{self.hit/self.count:.1%}"
+        same((self.end, self.missing, self.hit, self.count, self.changed), (632, 598, 5, 6, "83.3%"), "图 10")
+        require(self.missing in b["changedHeadLines"][anchor["path"]] and
+                anchor["line"] <= self.missing <= anchor["end"] and
+                b["coverageBaseline"]["status"] == "not_imported", "变更行所在范围")
+        # 仅图中出现的第 166 行与局部总分母，绑定已目视核对的原始 PNG。
+        for key, fingerprint in ((5, "ee7db8048e20537c8495d0bfdeae59a5fe55c0b463c053378f6138ddfd462818"),
+                                 (10, "87841920a7dfe10d4861c9162b91d2cb422b62cf0ef75272fd1ae5315f446873")):
+            same(hashlib.sha256(source(key).read_bytes()).hexdigest(), fingerprint, f"图 {key} 读数发生变化，请复核")
+        self.critic = 166
+        self.scope = f"table.py L1–{self.end}"
+        self.scope_values = f"行覆盖率 {74/155:.1%}（74 / 155 行），分支覆盖率 {14/64:.1%}（14 / 64 个分支）"
+        self.phone = " × ".join(str(v//2) for v in image_size(12))
 
     def flow(self, method):
-        g = self.graphs[method]
-        return " → ".join(f"{g[v+'NodeCount']}/{g[v+'EdgeCount']}" for v in ("base", "head"))
+        a, b, c, e = self.graphs[method]
+        return f"{a}→{b} 节点 / {c}→{e} 边"
 
 
-def label(ax, x, y, value, size=12, color=NAVY, bold=False, align="left", **kw):
-    prop = FontProperties(fname=str(BOLD if bold else REGULAR), size=size)
-    return ax.text(x, y, value, color=color, fontproperties=prop, ha=align, va="center", **kw)
+def image_size(key):
+    with Image.open(source(key)) as im:
+        return im.size
 
 
-def finish_chart(fig, name):
-    """先在最终 DPI 渲染，再按实际包围盒检查图中文字，不使用会改变画布的 tight 裁剪。"""
-    fig.canvas.draw()
-    renderer = fig.canvas.get_renderer()
-    labels = []
-    for obj in fig.findobj(Text):
-        if not obj.get_visible() or not obj.get_text().strip():
-            continue
-        box = obj.get_window_extent(renderer)
-        if box.width == 0 or box.height == 0:
-            continue
-        require(box.x0 >= 0 and box.x1 <= fig.bbox.width and box.y0 >= 0 and box.y1 <= fig.bbox.height,
-                f"{name} 图中文字越界 {obj.get_text()}")
-        for other, bound in labels:
-            require(not box.overlaps(bound), f"{name} 图中文字相交 {obj.get_text()} / {other}")
-        labels.append((obj.get_text(), box))
-    fig.savefig(CHARTS / name, dpi=DPI, facecolor=WHITE)
-    plt.close(fig)
+@lru_cache(maxsize=160)
+def font(px, bold=False):
+    return ImageFont.truetype(str(BOLD if bold else REG), px)
 
 
-def architecture_chart():
-    name = "arch-diagram.png"
-    fig = plt.figure(figsize=CHART_SIZES[name], dpi=DPI)
-    ax = fig.add_axes([0, 0, 1, 1], xlim=(0, 12), ylim=(0, 6.8))
-    ax.axis("off")
-    rows = [
-        ("交互展示层", BLUE, "Vue 3 + TypeScript + Vite    /    Dagre + SVG",
-         "架构拓扑、代码仓库、提交与分支、合并请求",
-         "问答与批注抽屉支持行级定位，适配 390 px 窄屏"),
-        ("应用与契约层", CYAN, "Python 3.13 + FastAPI    /    61 个 API 路由与同源 SPA",
-         "双层 RBAC 控制账号与项目权限，写请求校验 CSRF 和 Host",
-         "SQLAlchemy 2.x + SQLite 共 14 张表，图与报告按 JSON 保存"),
-        ("静态分析与图引擎层", BLUE, "Git CLI 快照    /    固定 SHA、merge-base、WORKTREE 与 RLock",
-         "Python AST 用 _owned_nodes 区分作用域，Kotlin Tree-sitter 读取 Gradle / Room",
-         "L1–L3 拓扑、双版 CFG 对齐、分版本反向 BFS（最深 3 层，最多 25 项）"),
-        ("增强服务与交付底座", CYAN, "LLM 协议    /    OpenAI 兼容（含 DeepSeek）、Anthropic、Gemini",
-         "模型失败时保留静态结果。覆盖率支持 5 种格式、5 种状态和 XXE 防护",
-         "离线脱敏导出 MD / JSON     ·     Docker 多阶段镜像、CI 与 Playwright E2E"),
-    ]
-    for index, (title, color, head, a, b) in enumerate(rows):
-        y = 6.04 - index * 1.565
-        ax.add_patch(FancyBboxPatch((.10, y-.622), 11.8, 1.244,
-                     boxstyle="round,pad=0.008,rounding_size=0.135", facecolor=TINT[color],
-                     edgecolor="#CADCF2" if color == BLUE else "#BCE7EC", linewidth=1))
-        label(ax, .34, y+.19, f"L{index+1}", 20, color, True)
-        label(ax, .34, y-.235, title, 13.6, NAVY, True)
-        ax.plot([2.38]*2, [y-.38, y+.38], color="#C0D5E8", lw=1.1)
-        label(ax, 2.63, y+.345, head, 13.1, color, True)
-        label(ax, 2.63, y-.015, a, 12.5, STEEL)
-        label(ax, 2.63, y-.36, b, 12.5, STEEL)
-        if index < 3:
-            ax.annotate("", xy=(1.18, y-.94), xytext=(1.18, y-.635),
-                        arrowprops=dict(arrowstyle="-|>", color=color, lw=1.8, mutation_scale=14,
-                                        shrinkA=0, shrinkB=0))
-    ax.add_patch(FancyBboxPatch((.10, .06), 11.8, .49, boxstyle="round,pad=0,rounding_size=0.09",
-                               facecolor=SLATE, edgecolor="none"))
-    label(ax, .36, .305, "跨层约束", 13, AQUA, True)
-    label(ax, 2.63, .305, "项目权限隔离     /     版本与源码锚点     /     审核冻结     /     敏感信息脱敏", 12.7, WHITE)
-    finish_chart(fig, name)
+@lru_cache(maxsize=2)
+def cmap(bold):
+    with TTFont(str(BOLD if bold else REG), fontNumber=0) as f:
+        return set(f.getBestCmap())
 
 
-def coverage_chart(d):
-    name = "coverage-chart.png"
-    fig = plt.figure(figsize=CHART_SIZES[name], dpi=DPI)
-    ax = fig.add_axes([0, 0, 1, 1], xlim=(0, 8.4), ylim=(0, 5.2))
-    ax.axis("off")
-    for x, color, text in ((.24, BLUE, "行覆盖率"), (1.96, CYAN, "分支覆盖率")):
-        ax.add_patch(Rectangle((x, 4.83), .18, .18, fc=color))
-        label(ax, x+.27, 4.92, text, 12.2, STEEL, True)
-    ax.plot([4.08, 4.54], [4.92]*2, color=RED, ls="--", lw=1.9)
-    label(ax, 4.66, 4.92, f"{d.limit:.1f}% 课程行覆盖率门禁红线", 12.1, RED, True)
-    y = lambda v: .94 + .0297 * v
-    for v in (0, 25, 50, 75, 100):
-        label(ax, .68, y(v), f"{v}%", 10.5, MUTED, align="right")
-        ax.plot([.82, 8.26], [y(v)]*2, lw=.85, color=BORDER, zorder=0)
-    for k, (key, scope, mid) in enumerate((("backend", "后端 app/", 2.66), ("frontend", "前端 src/", 6.42))):
-        for metric, offset, c in (("lines", -.817, BLUE), ("branches", .817, CYAN)):
-            x = mid + offset
-            stat = d.gate[key][metric]
-            val = stat["pct"]
-            ax.bar(x, y(val)-y(0), width=1.29, bottom=y(0), color=c)
-            label(ax, x, y(val)+.442, f"{val:.2f}%", 15, c, True, "center")
-            label(ax, x, y(val)+.158, f"({stat['covered']}/{stat['total']})", 11.5, STEEL, False, "center",
-                  bbox=dict(boxstyle="square,pad=0.025", facecolor=WHITE, edgecolor="none"))
-        label(ax, mid, .602, f"{scope}   ·   {d.passed[k]} passed", 13.1, NAVY, True, "center")
-        label(ax, mid, .233, f"行覆盖率余量   +{d.rates[k]-d.limit:.2f}pp", 12.1, GREEN, True, "center")
-    ax.plot([.82, 8.26], [y(d.limit)]*2, lw=3.3, color=WHITE, alpha=.65, zorder=3)
-    ax.plot([.82, 8.26], [y(d.limit)]*2, lw=1.9, color=RED, ls=(0, (4, 2.2)), zorder=4)
-    finish_chart(fig, name)
-
-
-def benchmark_chart(d):
-    name = "benchmark-chart.png"
-    fig, (left, right) = plt.subplots(1, 2, figsize=CHART_SIZES[name], dpi=DPI)
-    fig.subplots_adjust(left=.01, bottom=.01, right=.99, top=.99, wspace=.11)
-    for ax in (left, right):
-        ax.set(xlim=(0, 5.66), ylim=(0, 4.12))
-        ax.axis("off")
-    fig.add_artist(plt.Line2D([.5, .5], [.05, .95], color=BORDER, linewidth=1.2))
-    label(left, .05, 3.85, "TinyDB 案例 B 各阶段耗时", 15, NAVY, True)
-    label(left, 5.59, 3.85, "毫秒", 11, MUTED, align="right")
-    titles = ("Base 解析", "Head 解析", "架构拓扑", "影响与 CFG 分析", "离线脱敏导出")
-    for j, (text, v) in enumerate(zip(titles, d.ms)):
-        y = 3.29 - j*.605
-        label(left, .05, y, text, 12.1, STEEL, j == 3)
-        length = v / max(d.ms) * 2.64
-        left.barh(y, length, height=.294, left=1.61, color=(SKY, SKY, CYAN, BLUE, GREEN)[j])
-        label(left, 1.735+length, y, f"{v:.2f} ms", 11.7, NAVY, True)
-    label(left, .05, .25, f"核心解析、拓扑与分析 {d.core/1000:.2f} s（<2.2 s） · 含导出 {d.total/1000:.2f} s",
-          12.25, BLUE, True)
-    label(right, .015, 3.85, "第五章 CI 构建耗时", 15, NAVY, True)
-    label(right, 5.57, 3.85, f"-{d.saved:.1f}%  耗时缩短", 13.2, GREEN, True, "right")
-    colors = ("#93C5FD", BLUE, CYAN, AMBER)
-    for j, item in enumerate(("安装", "编译", "测试", "打包")):
-        x = .48+1.25*j
-        right.add_patch(Rectangle((x, 3.35), .158, .158, fc=colors[j]))
-        label(right, x+.23, 3.423, item, 11.7, STEEL)
-    for k, (text, stages) in enumerate(zip(("干净构建", "复用依赖"), d.stages)):
-        x, baseline = 1.45+k*2.69, .84
-        for part, (s, c) in enumerate(zip(stages, colors)):
-            h = s * 1.989 / d.clean
-            if s:
-                right.bar(x, h, bottom=baseline, width=1.52, color=c)
-                if h > .27:
-                    label(right, x, baseline+h/2, f"{s:.3f}", 11.5, NAVY if not part else WHITE, True, "center")
-            baseline += h
-        label(right, x, baseline+.193, f"{sum(stages):.3f} s", 13.1, NAVY, True, "center")
-        label(right, x, .63, text, 11.5, STEEL, True, "center")
-    label(right, 2.83, .225, f"ZIP {d.zip_size:,} B  ·  SHA-256 100% 一致", 12.4, GREEN, True, "center")
-    finish_chart(fig, name)
-
-
-def make_charts(d):
-    CHARTS.mkdir(parents=True, exist_ok=True)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        architecture_chart()
-        coverage_chart(d)
-        benchmark_chart(d)
-    GLYPH_WARNINGS[:] = [str(w.message) for w in caught if re.search("glyph.*missing", str(w.message), re.I)]
-    require(not GLYPH_WARNINGS, "缺字告警 " + str(GLYPH_WARNINGS))
-
-
-# 幻灯片坐标均为英寸。底板包住子项，正文、图注、标签和图片各占一块互斥区域。
-def rgb(hex_color):
-    return RGBColor.from_string(hex_color[1:])
-
-
-def rect(slide, x, y, w, h, color=WHITE, edge=BORDER, radius=.12, *, role="底板"):
-    kind = MSO_SHAPE.ROUNDED_RECTANGLE if radius else MSO_SHAPE.RECTANGLE
-    obj = slide.shapes.add_shape(kind, Inches(x), Inches(y), Inches(w), Inches(h))
-    obj.name = f"{role} {obj.shape_id}"
-    if radius:
-        obj.adjustments[0] = min(.5, radius/min(w, h))
-    obj.fill.solid()
-    obj.fill.fore_color.rgb = rgb(color)
-    if edge:
-        obj.line.color.rgb, obj.line.width = rgb(edge), Pt(.85)
-    else:
-        obj.line.fill.background()
-    obj.shadow.inherit = False
-    return obj
-
-
-def rule(slide, x, y, w, h=.012, color=BORDER):
-    return rect(slide, x, y, w, h, color, None, 0, role="分隔线")
-
-
-def set_font(run, size, color, bold):
-    f = run.font
-    f.name, f.size, f.bold = FONT_NAME, Pt(size), bold
-    f.color.rgb = rgb(color)
-    props = run._r.get_or_add_rPr()
-    props.set("lang", "zh-CN")
-    for tag in ("a:ea", "a:cs"):
-        font = OxmlElement(tag)
-        font.set("typeface", FONT_NAME)
-        props.append(font)
-
-
-def txt(slide, x, y, w, text, size=11, color=STEEL, bold=False,
-        align="left", *, height=None, spacing=1.4, bg=None, edge=None, radius=.08):
-    """固定行距，不让 Office 的自动缩字掩盖溢出。y 是文字框顶端。"""
-    rows = text.split("\n")
-    h = height if height is not None else (len(rows) * size * spacing + 1.5) / 72
-    if bg:
-        shape = rect(slide, x, y, w, h, bg, edge, radius, role="标签")
-    else:
-        shape = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
-    shape.name = ("标签 " if bg else "文本 ") + rows[0][:32]
-    frame = shape.text_frame
-    frame.clear()
-    frame.auto_size = MSO_AUTO_SIZE.NONE
-    frame.word_wrap = True
-    frame.vertical_anchor = MSO_ANCHOR.MIDDLE
-    frame.margin_left = frame.margin_right = Pt(2 if bg else 0)
-    frame.margin_top = frame.margin_bottom = Pt(0)
-    for i, line in enumerate(rows):
-        p = frame.add_paragraph() if i else frame.paragraphs[0]
-        p.alignment = {"left": PP_ALIGN.LEFT, "center": PP_ALIGN.CENTER, "right": PP_ALIGN.RIGHT}[align]
-        p.space_after = p.space_before = Pt(0)
-        p.line_spacing = Pt(round(size*spacing, 2))
-        # 中文允许按字折行，拉丁字母尽量保留完整单词。
-        pp = p._p.get_or_add_pPr()
-        pp.set("eaLnBrk", "1")
-        pp.set("latinLnBrk", "0")
-        run = p.add_run()
-        run.text = line
-        set_font(run, size, color, bold)
-    return shape
-
-
-def tag(slide, x, y, w, value, color=BLUE, *, h=.35, size=9.5, dark=False):
-    txt(slide, x, y, w, value, size, color, True, "center", height=h,
-        bg=SLATE if dark else TINT[color], edge=STEEL if dark else None, radius=h/2)
-
-
-def picture(slide, path, x, y, w, h):
-    with Image.open(path) as im:
-        iw, ih = im.size
-    ratio = min(w/iw, h/ih)
-    pw, ph = ratio*iw, ratio*ih
-    obj = slide.shapes.add_picture(str(path), Inches(x+(w-pw)/2), Inches(y+(h-ph)/2),
-                                   width=Inches(pw), height=Inches(ph))
-    obj.name = path.name
-    return obj
-
-
-def framed(slide, path, x, y, w, h, caption, *, pad=.085, cap=.405, dark=False):
-    # 图注独占图外底部一行。嵌入原文件，无缩图、裁切或透明遮罩。
-    rect(slide, x, y, w, h, SLATE if dark else WHITE, STEEL if dark else BORDER, .14)
-    img = picture(slide, path, x+pad, y+pad, w-2*pad, h-cap-pad)
-    img._element.nvPicPr.cNvPr.set("descr", caption)
-    txt(slide, x+.08, y+h-cap+.025, w-.16, caption, 9.7, LIGHT if dark else MUTED,
-        False, "center", height=cap-.07)
-
-
-def shot(n):
-    path, = SHOTS.glob(f"{n:02d}-*.png")
-    return path
-
-
-def base_slide(pres, dark=False):
-    slide = pres.slides.add_slide(pres.slide_layouts[6])
-    fill = slide.background.fill
-    fill.solid()
-    fill.fore_color.rgb = rgb(NAVY if dark else PAPER)
-    rule(slide, 0, 0, 9.73, .072 if dark else .06, SKY if dark else BLUE)
-    rule(slide, 9.73, 0, W-9.73, .072 if dark else .06, AQUA if dark else CYAN)
-    return slide
-
-
-def header(pres, talk, section, takeaway):
-    s = base_slide(pres)
-    n = len(pres.slides)
-    tag(s, M, .275, 1.35, section, h=.395, size=10.1)
-    txt(s, 2.025, .20, 9.65, talk[n-1].title, 23, NAVY, True)
-    tag(s, 11.855, .275, 1, f"{n:02d} / 14", STEEL, h=.395)
-    txt(s, M+.02, .833, CW-.04, takeaway, 11.5, MUTED)
-    rule(s, M, 7.038, CW)
-    txt(s, M, 7.163, 4, "Impact-Trace-LLM", 8.5, MUTED, True)
-    txt(s, 8.25, 7.163, W-M-8.25, f"{section}     /     {n:02d}", 8.5, MUTED, False, "right")
-    return s
-
-
-def stack(slide, x, w, items, y=1.285, bottom=6.87):
-    """右侧要点纵排，每项标题后跟一至三行解说。"""
-    gap = .108
-    h = (bottom-y-(len(items)-1)*gap)/len(items)
-    for i, (color, title, body) in enumerate(items):
-        start = y+i*(h+gap)
-        rect(slide, x, start, w, h)
-        rule(slide, x+.176, start+.182, .048, .235, color)
-        highlight = color == GREEN and ("→" in title or "%" in title)
-        txt(slide, x+.34, start+.118, w-.465, title, 13.25, GREEN if highlight else NAVY, True)
-        txt(slide, x+.18, start+.47, w-.34, body, 10.65, STEEL, height=h-.58, spacing=1.47)
-
-
-def pair_screens(s, first, left, right):
-    w = (CW-.17)/2
-    for index, text in enumerate((left, right)):
-        framed(s, shot(first+index), M+index*(w+.17), 1.265, w, 4.19, text, pad=.065, cap=.39)
-
-
-def strip(s, columns):
-    n = len(columns)
-    x, y, h = M, 5.635, 1.23
-    rect(s, x, y, CW, h)
-    w = CW/n
-    for i, (title, body, color) in enumerate(columns):
-        x0 = x+i*w
-        if i:
-            rule(s, x0, y+.23, .012, h-.46)
-        txt(s, x0+.085, y+.13, w-.17, title, 13.1, color, True, "center")
-        txt(s, x0+.08, y+.485, w-.16, body, 10.5, STEEL, False, "center", height=.59)
-
-
-def opening(pres, d):
-    s = base_slide(pres, True)
-    rule(s, .68, .59, .055, .245, AQUA)
-    txt(s, .87, .562, 6.5, "软件工程课程答辩     /     产品演示", 11.25, LIGHT, True)
-    txt(s, 9, .562, 3.63, "方案 B     /     项目汇报", 11.25, AQUA, True, "right")
-    txt(s, .62, 1.62, 7.53, "Impact-Trace-LLM", 43, WHITE, True)
-    txt(s, .695, 2.79, 7.38, "基于 LLM 与代码知识图谱的\n软件变更影响与 Git 审阅工作台", 22.5, WHITE, True, spacing=1.53)
-    for j, item in enumerate(("三层架构拓扑", "双版流程对照", "调用影响追踪", "双角色审阅")):
-        tag(s, .695+j*1.815, 4.37, 1.67, item, AQUA if j % 2 else "#93C5FD",
-            h=.48, size=10.8, dark=True)
-    framed(s, shot(1), 8.19, 1.65, 4.47, 3.39, "工作台登录入口   ·   开发者与审核者分工协作",
-           dark=True, cap=.505, pad=.12)
-    rule(s, .69, 5.83, 11.96, .015, STEEL)
-    txt(s, .69, 6.11, 7.48, "Python 3.13   /   FastAPI   /   SQLAlchemy 2.x   /   SQLite", 11.5, WHITE, True)
-    txt(s, .69, 6.56, 7.48, "Vue 3   /   TypeScript   /   Vite   /   Dagre + SVG", 11.5, LIGHT)
-    txt(s, 8.2, 6.11, 4.44, "TinyDB 案例 B     ·     PR #616", 11.5, AQUA, True, "right")
-    txt(s, 8.2, 6.56, 4.44, d.pair, 11.5, LIGHT, False, "right")
-
-
-def motivation(pres, talk):
-    s = header(pres, talk, "项目背景", "AI 改完代码后，审核者还要查清影响传到了哪里，以及哪些判断有测试支持。")
-    for j, (color, title, text) in enumerate((
-        (BLUE, "改动会传到哪些调用方？", "当 update 遇到缺失的文档 ID 时，处理方式变了。\n依赖原先异常分支的 upsert 还能正确插入吗？"),
-        (CYAN, "哪些结论值得签字确认？", "一份报告里可能同时有原始要求、模型推测和人工意见。\n如果看不到版本和执行记录，审核者就难以核实结论。"))):
-        x = M+j*6.275
-        rect(s, x, 1.305, 6.095, 1.8)
-        txt(s, x+.23, 1.52, .65, f"0{j+1}", 20, color, True)
-        txt(s, x+.95, 1.58, 4.94, title, 16.2, NAVY, True)
-        txt(s, x+.24, 2.159, 5.67, text, 11.4, STEEL, spacing=1.55)
-    rows = [
-        ("审核问题", "只看行级 Diff", "只让 LLM 阅读差异"),
-        ("调用影响", "能看见代码增删，还需逐个查找调用者。", "缺少调用图时，容易漏掉未出现在补丁中的调用者。"),
-        ("执行路径", "分支和异常处理分散在多处，需要手动还原。", "遇到重复代码块，模型可能给出未经核实的对应关系。"),
-        ("测试证据", "新增测试能在补丁中看到，执行结果仍要另查。", "建议补测的场景，可能被误读为已有测试。"),
-        ("审阅追溯", "补丁本身没有记录审核意见和测试条件。", "再次生成的解释可能变化，难以还原审核时的依据。"),
-    ]
-    rect(s, M, 3.34, CW, 3.51)
-    for idx, (x, width) in enumerate(((.72, 1.67), (2.55, 4.8), (7.47, 5.23))):
-        for i, row in enumerate(rows):
-            txt(s, x, 3.415+i*.69, width, row[idx], 12.8 if i == 0 else 10.9,
-                (BLUE if idx else NAVY) if not i else (NAVY if not idx else STEEL),
-                not i or not idx, height=.56)
-    for i in range(4):
-        rule(s, .68, 4.03+.69*i, CW-.4)
-
-
-def panorama(pres, talk, d):
-    s = header(pres, talk, "功能全景", "开发者发起分析，审核者核对证据。账号角色和项目权限共同决定每个人能做什么。")
-    phases = [
-        ("F1–F3", "入口治理", "登录并分配项目\n选择仓库和 Git 版本"),
-        ("F4", "结构解析", "解析 Python 与 Kotlin\n建立带源码位置的代码图谱"),
-        ("F5–F8", "变更影响", "比较差异、回查调用者\n对照流程图，按需启用 LLM"),
-        ("F9–F10", "审阅留痕", "核对覆盖率并追加审核\n重开历史或导出报告"),
-    ]
-    for i, (ids, title, body) in enumerate(phases):
-        x, color = M+3.13*i, (BLUE, CYAN, BLUE, GREEN)[i]
-        rect(s, x, 1.3, 2.98, 1.81)
-        txt(s, x+.18, 1.475, 1.36, ids, 10.3, color, True)
-        if i < 3:
-            txt(s, x+2.32, 1.389, .44, "→", 17, color, True, "right")
-        txt(s, x+.18, 1.83, 2.56, title, 14.4, NAVY, True)
-        txt(s, x+.18, 2.323, 2.65, body, 10.7, STEEL, spacing=1.5)
-    rect(s, M, 3.29, CW, 2.375)
-    txt(s, .69, 3.443, 3.92, "双层 RBAC 权限矩阵", 13.7, NAVY, True)
-    txt(s, 5, 3.474, 7.62, "owner 按 maintainer 授权，viewer 只读。多人项目的 PR 发起人不得自审。", 10, MUTED, False, "right")
-    rows = [("操作", "账号角色限制", "项目权限要求"),
-            ("分析、导入与 Git 写入", "admin、user、developer 可操作", "维护者或协作者"),
-            ("追加审核", "admin、user、reviewer 可操作", "维护者或协作者"),
-            ("管理项目及成员", "reviewer 无管理权限", "管理员或项目维护者")]
-    for i, values in enumerate(rows):
-        if i:
-            rule(s, .675, 4.264+.412*(i-1), CW-.39)
-        for (x, w), val in zip(((.696, 3.45), (4.44, 4.69), (9.58, 3.04)), values):
-            txt(s, x, 3.885+i*.412, w, val, 10.8, BLUE if not i else STEEL, not i)
-    rect(s, M, 5.856, CW, 1.005, SLATE, None)
-    txt(s, .717, 6.194, 1.72, "方案 B 终版", 13.5, WHITE, True)
-    for j, (num, desc) in enumerate((("61", "个 API 路由"), ("14", "张业务表"), ("3", "种模型协议"),
-                                    ("5", "种报告格式"), (str(sum(d.passed)), "项平台单测通过"))):
-        x = 2.48+j*2.05
-        txt(s, x, 5.928, 1.96, num, 18.25, AQUA, True, "center")
-        txt(s, x, 6.444, 1.96, desc, 9.5, WHITE, False, "center")
-
-
-def architecture(pres, talk):
-    s = header(pres, talk, "技术架构", "FastAPI 同源提供工作台与 API。固定版本的拓扑和分析报告存入 SQLite，模型服务可选。")
-    framed(s, CHARTS/"arch-diagram.png", M, 1.28, 8.58, 5.59,
-           "四层系统架构   ·   61 个 /api 路由，加上同源 SPA 入口 GET / 共 62 个路由")
-    txt(s, 9.279, 1.31, 3.5, "ADR-0001 的三项取舍", 14, BLUE, True)
-    stack(s, 9.25, 3.60, [
-        (BLUE, "Cytoscape.js → Dagre + SVG",
-         "Dagre 只负责布局，Vue 绘制 SVG。\n减少图形依赖，复用 DOM 样式、\n焦点管理和键盘事件。"),
-        (CYAN, "按快照保存图谱",
-         "拓扑按项目和 SHA 缓存，分析结果\n以 JSON 存入任务表，省去逐个\n维护节点表与边表的成本。"),
-        (GREEN, "单仓构建，同源部署",
-         "Node 22 编译前端，Python 3.13\n镜像提供页面和接口。当前单服务\n使用 SQLite，写锁限于进程内。"),
-    ], y=1.805)
-
-
-def algorithms(pres, talk, d):
-    s = header(pres, talk, "核心算法", "先在每个版本内找出真实路径，再合并结果。无法可靠配对的节点保留给审核者判断。")
-    rows = [
-        (BLUE, "分版本反向 BFS 隔离新旧调用路径",
-         "从变更方法出发，在 base 和 head 各自反查调用者。\n按符号合并最短路径，等距时优先保留 head 的源码位置。\n这样可以避免把两版的边拼成一条从未存在的路径。",
-         "深度上限 3 层，最多 25 项。实际截断时标记为部分完成。"),
-        (CYAN, "保留同时改动的调用者，排除同名误报",
-         "不再把全部变更方法预先标成已访问，避免漏掉 upsert。\n调用者本身也有变化时，保留 alsoChanged 标记。\n_owned_nodes 跳过内部定义，按实际作用域归属调用。",
-         "内部函数调用的是 dict.update，排除 update_multiple 误报。"),
-        (AMBER, "双语言控制流图按节点和连线对照",
-         "Python AST 和 Kotlin Tree-sitter 生成两版控制流图。\n按符号配对函数，再比较分支、回边和退出路径。\n旧图标红修改与删除，复杂语法折叠后给出提示。",
-         f"Table.update 有 {d.ambiguous} 处待确认对应，重复分支留给人工判断。"),
-        (GREEN, "模型失败时仍可核对静态证据",
-         "三种协议共用锚点校验，过滤非法路径和行号。\n模型调用失败时保留分析结果，报告标记为部分完成。\n写回解释前再次检查审核记录，避免并发覆盖。",
-         "已审核的任务拒绝原地解读，返回 HTTP 409。"),
-    ]
-    for j, (color, title, body, note) in enumerate(rows):
-        x, y = M+(j%2)*6.278, 1.28+(j//2)*2.87
-        rect(s, x, y, 6.095, 2.703)
-        tag(s, x+.207, y+.218, .52, f"0{j+1}", color, h=.38, size=10.2)
-        txt(s, x+.88, y+.242, 5.02, title, 13.8, NAVY, True)
-        txt(s, x+.225, y+.833, 5.655, body, 11.15, STEEL, spacing=1.64)
-        rule(s, x+.22, y+1.997, 5.63)
-        txt(s, x+.22, y+2.196, 5.7, note, 10.35, color if color != AMBER else "#995006", True)
-
-
-def demos(pres, talk, d):
-    s = header(pres, talk, "实机演示 ①", "沿导入边或调用边打开源码。在固定提交上选中代码行，就能把问题与批注留在同一处。")
-    pair_screens(s, 2, "架构拓扑   ·   查看模块间的导入与调用关系，切换横向或纵向布局",
-                 f"代码仓库   ·   {d.head} 的 tinydb/table.py 第 449 行与右侧批注")
-    strip(s, [
-        ("L1 至 L3 逐层下钻", "模块、子模块、核心文件\n逐层缩小阅读范围", BLUE),
-        ("语义边回源", "点击带源码锚点的依赖边\n查看对应的导入或调用位置", CYAN),
-        ("固定 SHA 浏览", "高亮指定行，支持 Markdown、\nHTML 与 PDF 预览", BLUE),
-        ("行级问答与批注", "右侧抽屉保留当前行上下文\n问答历史按会话和快照筛选", CYAN),
-    ])
-
-    s = header(pres, talk, "实机演示 ②", "这次修复改变了缺失文档 ID 的处理逻辑。反查调用者后，唯一确认的直接影响落在 Table.upsert。")
-    framed(s, shot(4), M, 1.28, 8.13, 5.59, "影响与总览   ·   分析、模型和审阅状态分别显示，拓扑下方列出受影响的调用者")
-    i = d.impact
-    a = i["anchor"]
-    stack(s, 8.79, 4.06, [
-        (BLUE, "PR #616  修复问题 #591", f"{d.pair}\n固定两次提交，对比同一份历史修复。"),
-        (GREEN, i["chain"], f"唯一真阳性，距离 {i['distance']}，标注「自身也有改动」。\n{i['revision']} 版 {a['path']} 的 L{a['line']}–L{a['end']}。"),
-        (RED, "排除 Table.update_multiple 误报", "第 535 行实际调用 dict.update。\n按作用域剪枝后，这条历史误报已消除。"),
-        (AMBER, f"两版共 {d.calls} 条未解析调用", f"解析失败 {d.diag['parseErrorFiles']} 个文件，跳过 {len(d.diag['skippedFiles'])} 个文件。\n诊断保留动态转发等无法确定的调用。"),
-    ])
-
-    s = header(pres, talk, "实机演示 ③", f"三个方法的连线都有变化。Table.update 中有 {d.ambiguous} 处对应关系待确认，复杂语法的折叠位置单独提示。")
-    pair_screens(s, 5, "前后对照   ·   双图共享缩放，匹配节点联动高亮，按 Enter 返回源码",
-                 "旧图标红   ·   直接标出删除和修改，新增逻辑以旁注说明，右侧可批注")
-    strip(s, [
-        (f"{name}      {d.flow(name)}", "节点 / 边     ·     "+result, c)
-        for name, result, c in zip(d.graphs, ("先过滤缺失 ID，再更新", "空列表转入插入分支", "先过滤缺失 ID，再删除"),
-                                   (BLUE, CYAN, BLUE))])
-
-    s = header(pres, talk, "实机演示 ④", f"同版报告覆盖了 6 行变更可执行代码中的 5 行。唯一未覆盖的 L{d.missing} 正是 upsert 调用 update 的位置。")
-    framed(s, shot(7), M, 1.28, 8.13, 5.59,
-           "TinyDB 导入实测   ·   整体行覆盖率 56.0%（352/629），整体分支覆盖率 28.2%（48/170）")
-    stack(s, 8.79, 4.06, [
-        (GREEN, f"{d.changed}（5/6 行）    版本匹配",
-         f"cobertura_xml 报告定位到未覆盖行\ntinydb/table.py L{d.missing} 的 self.update(...)。"),
-        (BLUE, "区分五种状态，保留缺失值", "未导入、版本不匹配、不适用、部分匹配、\n版本匹配。缺少指标时不显示虚假的 0%。"),
-        (CYAN, f"{d.tests['total']} 条已有测试与模型建议分栏",
-         f"含 {d.tests['changedTestCount']} 项新增回归测试和 {d.tests['staticCallTestCount']} 项静态调用关联。\n平台记录均为 not_run，不能据此判定通过。"),
-        (AMBER, "支持五种格式，防范 XXE", "Cobertura、JaCoCo、coverage.py、Vitest /\nIstanbul 和自定义 JSON。拒绝 XML 实体声明。"),
-    ])
-
-    s = header(pres, talk, "实机演示 ⑤", "开发者保留修改过程，审核者追加意见。审核生效后，重新分析会创建关联任务，原报告保持不变。")
-    pair_screens(s, 8, "AI 修改记录   ·   admin 与 reviewer 追加审核，已审报告禁用原地解读",
-                 "Git 工作区   ·   在 fix/unique-doc-ids 分支预审工作区，查看实时 Diff 并暂存、提交")
-    strip(s, [
-        ("原始材料与解读分开", "原始要求、日志、来源和缺失阶段\n与事后生成的模型解读分区显示", BLUE),
-        ("四态均须填写 test_notes", "通过、失败、阻塞、未执行\n均标注「手动记录，平台未执行」", CYAN),
-        ("审核后冻结", "原地解读返回 HTTP 409\n重试用 parent_task_id 关联", BLUE),
-        ("Git 写入保护", "同进程按仓库用 RLock 串行写入\n提交时禁用本地 Git 钩子", CYAN),
-    ])
-
-
-def quality(pres, talk, d):
-    s = header(pres, talk, "工程质量", f"平台后端和前端的行覆盖率分别为 {d.rates[0]:.2f}% 和 {d.rates[1]:.2f}%，均高于 {d.limit:.1f}% 课程门禁。分支覆盖率单独报告。")
-    rect(s, M, 1.28, 6.27, 5.59)
-    txt(s, .694, 1.49, 5.8, "平台自身的行覆盖率与分支覆盖率", 13.6, NAVY, True)
-    picture(s, CHARTS/"coverage-chart.png", .56, 1.938, 6.105, 3.872)
-    rule(s, .695, 5.98, 5.83)
-    txt(s, .59, 6.173, 6.05, f"平台单元测试共 {sum(d.passed)} 项通过，前端覆盖 {d.test_files} 个测试文件。", 10.4, STEEL, True, "center")
-    txt(s, .59, 6.50, 6.05, "图中分数为已覆盖数 / 总数，pp 表示百分点。", 9.4, MUTED, False, "center")
-    stack(s, 6.914, 3.31, [
-        (BLUE, "自包含的端到端测试", "Playwright 使用独立端口 18765，\n临时数据库与 Git 仓库覆盖双角色\n登录、分析、导入及审核操作。"),
-        (GREEN, "GitHub Actions 门禁", f"后端 pytest 与前端 Vitest 分别\n统计行覆盖率。任一端低于 {d.limit:g}%，\n该轮检查即失败。"),
-        (CYAN, "接口与导出防护", "写请求校验 CSRF，服务端校验\nHost。XML 导入防范 XXE，导出\n遮蔽本机路径与常见凭据。"),
-    ])
-    rect(s, 10.39, 1.28, 2.463, 5.59)
-    rect(s, 10.484, 1.445, 2.276, 4.873, NAVY, STEEL, .182)
-    picture(s, shot(10), 10.556, 1.57, 2.132, 4.622)
-    txt(s, 10.43, 6.463, 2.38, "390 × 844 窄屏实测", 9.8, MUTED, True, "center")
-
-
-def performance(pres, talk, d):
-    s = header(pres, talk, "实证基准", "左图记录一次 TinyDB 静态分析和离线导出。右图来自独立 CI 环境，第二轮复用依赖，仍重新编译并运行测试。")
-    framed(s, CHARTS/"benchmark-chart.png", M, 1.232, CW, 3.955,
-           f"两轮各通过 {d.ci_tests} 项前端测试，打包均用时 {d.stages[0][3]:.3f} s。3 个 dist 文件与 ZIP 的 SHA-256 逐一相同。", pad=.045, cap=.35)
-    for j, (title, body) in enumerate((
-        (f"核心耗时 {d.core/1000:.2f} s，含导出共 {d.total/1000:.2f} s",
-         f"两版解析共 {d.parse:.2f} ms，加上拓扑与影响分析共 {d.core:,.2f} ms。\n"
-         f"离线导出 JSON 和 Markdown 用时 {d.ms[-1]:.2f} ms，脱敏检查通过。\n"
-         f"含导出合计 {d.total:,.2f} ms，不含模型调用和外部测试耗时。"),
-        ("第五章独立实验与终版验收",
-         "Codex R1 → R3 实现原子回滚与保序去重，定位 D1–D3。\n"
-         "PR #6 验证 Vite 补丁后高危项从 1 降至 0，PR #12 验证评审修复。\n"
-         "方案 B 前后端契约问题 P1/P2 清零，Playwright 端到端验收通过。"),
-    )):
-        x = M+j*6.277
-        rect(s, x, 5.331, 6.095, 1.56)
-        txt(s, x+.18, 5.46, 5.76, title, 13.25, BLUE if not j else CYAN, True)
-        txt(s, x+.18, 5.88, 5.77, body, 10.6, STEEL, spacing=1.47)
-
-
-def roadmap(pres, talk, d):
-    s = header(pres, talk, "边界与规划", "动态转发和外部测试需要额外证据。后续工作依照可复现的样例、明确的使用需求和实测瓶颈安排。")
-    for j, heading in enumerate(("明确边界与诚实披露", "分阶段演进路线图")):
-        x = M+j*6.278
-        rect(s, x, 1.285, 6.095, 5.58)
-        txt(s, x+.251, 1.524, 5.55, heading, 15.2, NAVY, True)
-        rule(s, x+.255, 2.073, 5.565)
-    for i, (title, body) in enumerate((
-        ("动态转发可能漏报",
-         f"TinyDB.__getattr__ 在运行时转发调用。两版共 {d.calls} 条未解析调用，\n其中包含动态转发，无法确认的边不纳入影响图。"),
-        ("目标仓库测试由外部环境执行",
-         "平台提供静态测试线索，按提交接收覆盖率报告。\n执行条件、观察结果和未执行原因由审核者填写。"),
-        ("本次交付范围",
-         "未纳入 E3 误漏报反馈、E4 历史对比、FR-23 自动多场景活动图、\nTypeScript / JavaScript 解析及外部 PR 同步与 Webhook。"),
-    )):
-        y = 2.32+i*1.46
-        txt(s, .74, y, 5.535, title, 13.2, AMBER if not i else STEEL, True)
-        txt(s, .74, y+.429, 5.62, body, 10.7, STEEL, spacing=1.55)
-    for i, (title, body, color) in enumerate((
-        ("有标注与跨任务需求时，补足评估依据",
-         "明确标注任务和评价分母后，再记录误报与遗漏。\n需要跨任务跟踪时，先对齐版本、配置和实体身份。\n重复解析成为瓶颈后，验证增量结果与全量结果一致。", BLUE),
-        ("有固定样例和团队需求时，扩展集成",
-         "具备固定语法样例后，评估 TS / JS 解析。\n明确跨函数场景入口与分支后，评估自动活动图。\n需要接入托管平台事件时，先确定授权和版本映射。", CYAN),
-    )):
-        y = 2.312+i*2.07
-        tag(s, 7, y, .602, f"P{i+1}", color, h=.375, size=10.5)
-        txt(s, 7.75, y+.015, 4.93, title, 13.2, NAVY, True)
-        txt(s, 7.015, y+.548, 5.58, body, 11.05, STEEL, spacing=1.59)
-    txt(s, 7.02, 6.405, 5.56, "P1、P2 为建议评估顺序，具体排期取决于触发条件。", 9.65, MUTED)
-
-
-def closing(pres, d):
-    s = base_slide(pres, True)
-    txt(s, .625, .512, 6.6, "Impact-Trace-LLM    /    项目总结", 12, AQUA, True)
-    txt(s, 10.5, .512, 2.16, "14 / 14", 11, LIGHT, True, "right")
-    txt(s, .598, 1.085, 12.09, "一次代码修改，留下可复查的审阅依据", 28, WHITE, True)
-    items = [
-        ("静态分析与代码图谱", "两版调用图独立追踪，控制流变化可回源。\n案例 B 从 upsert 追到未覆盖的 L598。"),
-        ("开发与审核分工", "原始记录、模型建议和人工意见分别保存。\n审核后冻结原报告，关联重试保留历史。"),
-        ("高覆盖与可复现交付", f"后端 {d.rates[0]:.2f}%，前端 {d.rates[1]:.2f}%。\n两轮构建的 3 个文件与 ZIP 哈希均相同。")
-    ]
-    for i, (title, body) in enumerate(items):
-        x = .63+i*4.08
-        rect(s, x, 2.19, 3.91, 1.737, SLATE, STEEL)
-        txt(s, x+.19, 2.42, 3.55, title, 14, AQUA if i == 1 else "#93C5FD", True)
-        txt(s, x+.19, 3.015, 3.55, body, 10.55, WHITE, spacing=1.59)
-    rect(s, .63, 4.17, 12.068, 1.227, SLATE, STEEL)
-    for j, (label_text, command) in enumerate((
-        ("部署工作台", "docker compose up -d --build"),
-        ("归档已复核提交", "git archive --format=zip --prefix=Impact-Trace-LLM/ --output=../Impact-Trace-LLM.zip HEAD"),
-    )):
-        y = 4.365+.524*j
-        txt(s, .858, y, 1.674, label_text, 10.8, AQUA, True)
-        txt(s, 2.637, y-.019, 9.86, command, 11.25, WHITE, True)
-    txt(s, .653, 5.558, 11.95, "归档前核对 HEAD 中的文档与许可，确认本机凭据、数据库及生成目录未被跟踪。", 9.8, LIGHT)
-    rule(s, .64, 6.065, 12.03, .013, STEEL)
-    txt(s, .646, 6.508, 7.18, "github.com/Flysky701/Impact-Trace-LLM    ·    MIT License", 11.5, LIGHT)
-    txt(s, 8.085, 6.274, 4.6, "谢谢大家    Q&A", 24, WHITE, True, "right")
-
-
-@dataclass(frozen=True)
-class Speech:
-    title: str
-    seconds: int
-    cue: str
-    key: str
-    text: str
-    bridge: str
-    source: str
-
-
-def speeches(d):
-    design = "docs/architecture.md、docs/adr/0001-mvp-technology.md"
-    case = "docs/demo-scenario.md、tinydb-benchmark.json"
-    proof = "docs/verification-evidence.md"
-    return [
-        Speech("Impact-Trace-LLM", 20,
-               "停留在项目名和登录入口，点出右下角的真实案例。",
-               "今天追踪一次修复，看审核者怎样判断它能否合并。",
-               "各位老师好。假设 AI 修改了一个更新函数，让它跳过不存在的文档编号。这听起来很合理，可原来靠捕获异常做判断的调用方怎么办？今天我用 TinyDB 的一次真实修复，演示这套工作台怎样帮审核者找到答案。",
-               "我们先把审核者面前的难题拆开。", "README.md、01-login.png、docs/demo-scenario.md"),
-        Speech("项目背景与核心痛点", 33,
-               "先读左右两个问题，再沿表格扫过调用、路径、测试和历史四行。",
-               "审核者要找到受影响的调用者，也要核实每条测试结论的依据。",
-               "开发者交给我一份补丁，我可以很快看出哪几行变了，但还得翻遍调用方，确认谁依赖原来的行为。遇到分支和异常处理，几段分散的差异还要在脑子里拼成一条执行路径。"
-               "如果请模型总结，它可能建议我们补一项测试。几天后再打开报告，另一个人还得弄清楚，这项测试原本就有吗，谁跑过，针对哪次提交？这就是影响难追踪、审阅记录也难核实的原因。",
-               "所以我们按两个人实际交接工作的顺序来设计产品。", "README.md、docs/demo-scenario.md"),
-        Speech("系统定位与功能全景", 36,
-               "从左到右走一遍四阶段，再用矩阵交叉说明开发者和审核者的权限。",
-               "十项功能围绕同一次变更组织，账号与项目两层权限同时生效。",
-               "工作台把十项核心功能分成四段。先登录并选定项目和版本，接着解析代码，把模块、文件和函数关系画出来。开发者发起比较，查看流程变化和受影响的调用者，需要时再请模型解释。最后，审核者核对覆盖率，写下测试情况，保存结论。"
-               "中间这张表要横着读。比如开发者即使是项目维护者，也不能提交审核。审核者可以追加意见，却不能替开发者写入 Git。只有查看权限的成员可以读历史，不能改共享数据。",
-               "这几步怎样共用同一份版本证据？", "docs/requirements.md、"+proof),
-        Speech("系统总体架构与技术演进", 39,
-               "沿四层架构自上而下说明数据流，再看右侧三项技术决定。",
-               "后端确定版本和图的含义，前端布局并展示。图和任务按快照保存。",
-               "最上层是浏览器里的工作台。用户选中两个版本后，服务端先检查项目权限，再把版本解析成确定的提交。静态引擎分别读出两份代码，生成调用关系和控制流图。模型解读与覆盖率导入都可以稍后补充。"
-               "这里有三项工程取舍。后端已经确定了节点和连线的含义，前端只需要布局，所以改用 Dagre，配合 SVG 复用页面的焦点和键盘事件。审核时通常整份读取报告，直接保存图谱快照就够用。前端编译以后由同一个服务提供页面和接口，部署也简单一些。",
-               "下面看最容易误判的调用关系。", design),
-        Speech("核心分析算法与工程突破", 46,
-               "先看上排的路径隔离与作用域，再看下排的流程对齐和失败降级。",
-               "两版独立反查，保留自身也改动的调用者，排除内部函数的同名误报。",
-               "假设甲只在旧版调用乙，乙只在新版调用丙。先把两版的边合在一起，就会凭空出现甲到丙的路径。我们在两个版本里分别做反向广度优先搜索，最后才合并结果。每次最多向上找三层，保留二十五个受影响符号，实际截断时给出提示。"
-               "另一个细节是，调用者自己也可能被修改。如果一开始就把所有改过的方法标成已访问，就会把它漏掉。反过来，内部函数里的同名调用也不能随便算给外层。流程图同样保留不确定的对应关系。模型如果返回了无效行号，系统会过滤引用。即使解读失败，源码和静态结果依然可查。",
-               "我们切到实际界面，从一条依赖边开始。", design+"、"+case),
-        Speech("三层架构拓扑与多格式源码浏览", 33,
-               "先指左侧语义边，再指右图版本选择器、L449 高亮与批注抽屉。",
-               f"拓扑用来找方向，切到 {d.head} 后用第 449 行固定讨论位置。",
-               "左图是结构浏览。先看模块之间的依赖，再展开子模块，最后进入核心文件。边上的文字区分了导入和调用。图太宽时可以切换布局，也可以放大局部。带源码位置的边能够直接打开对应文件。"
-               f"右图切到了这次修复的目标提交。看高亮的第 449 行，它先把已更新编号的列表初始化为空。我们可以就在这里追问，全部编号都缺失时会返回什么，并把问题作为批注留下来。仓库里的说明文档和 PDF 也能直接预览。",
-               "接着看谁会用到这个返回值。", "02-topology-overview.png、03-code-explorer.png、docs/architecture.md"),
-        Speech("TinyDB 案例 B 的变更影响追踪", 48,
-               "核对 PR #616 和双提交，指向拓扑下方的「自身也有改动」，最后看诊断数字。",
-               "影响方向从 update 指向 upsert。实际源码里，是 upsert 调用 update。",
-               "这是 TinyDB 的第 616 号合并请求，修复了第 591 号问题。旧代码遇到缺失编号可能中途抛错，前面的文档却已经更新了。新版先筛出存在的编号，再统一执行操作。"
-               "请看拓扑下面这条影响链。箭头从被修改的 update 指向它的调用者 upsert，读源码时方向刚好相反。新版第五百九十八行就是直接调用点。调用者这次也改了，所以界面特意标注自身也有改动。"
-               "还有一个名字很像的方法曾经被误报。回到第五百三十五行就能看到，内部函数更新的是字典。区分作用域后，这条误报消失了。两版中还有一千三百四十四条调用没有静态解析出来，所以只能说当前确认了一条直接影响。",
-               "这条影响究竟改变了哪条执行路径？", case+"、04-tinydb-impact.png"),
-        Speech("前后流程图 Diff 与旧图标红", 41,
-               "左图看同步缩放与待确认提示，右图看删除和修改，再横读底部三组节点数与边数。",
-               f"三个函数都改了连线，{d.ambiguous} 处待确认说明存在重复分支。",
-               "左侧把新旧控制流图并排展开。缩放一边，另一边同步变化。悬停在已配对的节点上，可以找到另一版对应的节点，按回车就能打开源码。右侧切到旧图标红，删除和修改的位置更醒目。"
-               f"底下三个方法的连线都发生了变化。最值得看的是 upsert，它删掉了原先捕获异常的处理，改为检查返回的列表。列表为空时，才会进入插入分支。"
-               f"再看左图上方，update 有 {d.ambiguous} 处对应关系待确认。几个分支里重复出现了相同代码，系统把歧义和折叠位置标出来，留给人判断。",
-               "路径看明白了，再查测试有没有走到这里。", case+"、05-flow-diff-compare.png、06-flow-diff-old-marked.png"),
-        Speech("检查指标与覆盖率报告导入", 49,
-               "依次指向版本匹配、5/6、L598、下方左右分栏。强调外部执行与静态线索的区别。",
-               f"目标仓库变更行覆盖率 {d.changed}，未覆盖的 L598 正好落在已确认的调用链上。",
-               "先看左上角的绿色标记。这份外部测试报告与目标提交匹配，才可以用来核对这次修改。报告中有六行变更可执行代码，实际覆盖五行，覆盖率是百分之八十三点三。旁边两个比例分别统计整份报告的行和分支，分母不同。"
-               "点开唯一没覆盖的第五百九十八行，正好是刚才那一次调用。审核者现在可以提出一个具体的补测要求，给一组全部缺失的编号，检查更新返回空列表以后，插入分支能不能按预期工作。"
-               "下面的两栏也很重要。仓库里静态找到二十五项测试，包括五项新增回归测试，平台都没有运行。模型建议单独列在右边。报告缺失或者版本不对时，系统会说明原因，保留空值。这样就能区分还没有数据和确实一行都没有覆盖。",
-               "接下来把补测意见和判断依据一起留下来。", "07-checks-coverage.png（导入后）、"+case+"（静态线索）"),
-        Speech("AI 修改记录、双角色审阅与 Git 工作区", 45,
-               "说明换到重复 ID 的独立示例。先看左侧原始记录和追加审核，再看右侧工作区。",
-               "已审核的分析内容不可原地改写，重试创建新任务，人工记录始终标明来源。",
-               "这里换到另一个例子，要求重复的文档编号只处理一次。左图上方保存原始要求、操作记录、材料来源，还明确注明哪些阶段缺了记录。后来生成的模型解释单独保存，避免事后推测混进原始日志。"
-               "下面有管理员和审核者追加的意见。无论测试通过、失败、阻塞，还是没有执行，都要写说明。页面和导出同时标明这是人工记录，平台没有代跑。"
-               "审核以后，再要求模型覆盖原来的解释，接口会返回四零九。要重算就创建关联任务。右图是开发者的工作区，可以预审、查看差异、暂存并提交。同一进程内按仓库串行写入，提交时禁用本地钩子。",
-               "工作台自身的这些行为，怎样验证？", "08-ai-change-and-review.png、09-git-and-admin.png、docs/architecture.md"),
-        Speech("自动化测试、覆盖率门禁与移动端适配", 37,
-               "沿红线对照蓝柱，再解释青柱，最后展示右侧手机中的纵向拓扑。",
-               f"平台两端分别越过 {d.limit:g}% 行覆盖率门禁，窄屏验收独立运行。",
-               f"现在换一个统计对象，左图只看工作台自身的代码。蓝柱是行覆盖率，后端通过 {d.passed[0]} 项测试，覆盖率为 {d.rates[0]:.2f}%。前端在 {d.test_files} 个文件中通过 {d.passed[1]} 项，覆盖率为 {d.rates[1]:.2f}%。两端各自都要达到百分之七十五。青柱是分支覆盖率，单独报告。"
-               "单测之外，我们用独立端口、临时数据库和临时仓库启动浏览器验收。开发者发起分析后，换审核者登录，走完导入和审核流程。右边是宽三百九十像素的实机截图，拓扑可以纵向展开。",
-               "除了功能正确，我们也记录了耗时和构建结果。", proof+"、coverage-gate.json、10-mobile-responsive.png"),
-        Speech("实证性能基准与工程迭代", 55,
-               "先读左图的核心耗时与含导出总耗时，再看右图的安装阶段。最后说明独立实验与主仓的关系。",
-               "核心分析与含导出要分开计时。构建复用依赖后耗时缩短，产物相同。",
-               f"左图记录了一次固定案例的实测。两版解析合计约零点八八秒，加上拓扑和影响分析，核心用时 {d.core/1000:.2f} 秒。再算上两种格式的脱敏导出，全程是 {d.total/1000:.2f} 秒。低于二点二秒的说法只适用于核心步骤。"
-               f"右图是第五章的独立构建实验。第二轮省掉了安装，仍然重新编译和测试，耗时缩短 {d.saved:.1f}%。两轮各通过三十九项测试，三个构建文件和压缩包的哈希逐一相同。"
-               "另一次独立实验里，Codex 分三轮改进批量便签，先解决整批回滚，再处理重复编号的顺序和计数。我们还定位了三个缺陷，核对了重构前后的输出。依赖补丁消除了审计中的一项高危问题，评审发现的行号异常也在独立分支上修复并验证。工作台终版修复了前后端契约问题，并完成端到端验收。",
-               "这些结果都需要说明适用范围。", case+"、tmp/chapter5-completion/metrics.json、"+proof+"、契约修复提交 32b8b2d"),
-        Speech("已知局限与后续规划", 35,
-               "先指出动态转发，再按右侧 P1、P2 说明触发条件。这里的顺序是建议。",
-               "保留静态分析的未知项，按有无评价数据和实际需求决定后续投入。",
-               "回到开头的例子。在 TinyDB 里，数据库对象会把一部分调用动态转给默认表。静态分析无法可靠判断运行时的接收者，因此报告保留未解析记录。要判断漏掉了多少，需要有标注样本和明确的评价分母。"
-               "我建议第一阶段先在有标注任务时收集误报和遗漏，有跨任务需要时再做历史对比。第二阶段等语法样例和团队需求明确，再评估新语言、跨函数活动图和外部平台接入。目标仓测试仍放在外部受控环境执行。",
-               "最后回到审核者要做的决定。", "docs/roadmap.md、docs/demo-scenario.md"),
-        Speech("总结与 Q&A", 23,
-               "回指第 598 行，停在仓库和两条命令上。结束后保留本页供提问。",
-               "审核者能指出具体的风险行、缺失的测试和判断所依据的版本。",
-               "如果现在由我审核这次修改，我会请开发者补测第五百九十八行，确认全部编号缺失时确实会插入。这个要求有调用关系、有代码位置，也有覆盖率依据。补测后，下一位审核者还可以重开原报告，看到我们当时为什么做出这个判断。",
-               "屏幕上保留了部署命令、源码归档命令和仓库地址。谢谢各位老师，欢迎提问。", "README.md、LICENSE、07-checks-coverage.png"),
-    ]
-
-
-def qa(d):
-    return [
-        ("为什么不直接让 LLM 阅读全仓 Diff？",
-         "补丁未必包含依赖旧行为的调用方。即使把上下文补齐，也需要可重复核对的版本、路径和行号。工作台先按版本解析调用图和控制流，再选择是否生成解释。模型不可用时，审核者仍能查源码、审核和导出。锚点校验可以剔除无效位置，语义正确性还要人工判断。"),
-        ("如何判断 TinyDB.__getattr__ 带来的误报和漏报？",
-         f"`tinydb/database.py` 的 L251–L255 会把部分调用转发给默认表。静态图无法确认运行时接收者，所以保留诊断。{d.calls} 是两版未解析调用的总数，明细最多显示 50 条，不能把总数当成漏报数。案例中 L598 是已确认真阳性，L535 则是已排除的同名误报。要计算精确率和召回率，还得先准备标注集。"),
-        ("为什么放弃 Cytoscape.js，选择 Dagre + SVG？",
-         "项目已在后端确定节点类型、连线含义和匹配关系。Dagre 负责布局，Vue 渲染 SVG，标签、旁注、点击和键盘焦点能复用页面的 DOM 与样式。这样减少了需要维护的图形交互代码。ADR 没有量化包体差值，大图成本目前通过分层下钻控制。"),
-        ("为什么不在平台里直接运行目标仓库的测试？",
-         "不同仓库的依赖、测试服务和执行权限不同。当前工作台没有为任意仓库提供隔离执行环境。由外部 CI 在确定的提交上运行，再导入带版本的报告，更容易确认执行条件。案例 B 的 5 项 `changed_test` 和 20 项 `static_call` 都标为 `not_run`，外部覆盖率不能倒推出这 25 项全部运行过。"),
-        ("已有审核后为何返回 409？直接覆盖解释有什么问题？",
-         "原审核针对的是当时的报告。覆盖解释会改变审核意见所指的内容。接口在调用模型前检查一次，写回时再做条件更新。期间如果有人追加审核，写回也会失败。重试会重新解析输入引用，通过 `parent_task_id` 关联新旧任务，旧审核留在原任务。后续导入的覆盖率独立聚合。"),
-        (f"后端 {d.rates[0]:.2f}%、前端 {d.rates[1]:.2f}% 和目标仓 {d.changed} 有什么区别？",
-         f"前两项分别以平台 `app/` 与 `src/` 为分母，要求各自达到 {d.limit:.1f}%。第三项只统计 TinyDB 在目标提交上的变更可执行行，覆盖 5/6。该外部报告的整体行覆盖率为 56.0%（352/629），分支为 28.2%（48/170）。未导入时指标为空，不能填成零。"),
-        ("第五章 Codex 受控实验和工作台主仓是什么关系？",
-         "实验从 `ab9b07e` 开始。R1 逐条提交，遇错会留下部分修改。R2 用单事务保障原子回滚，但重复 ID 会误报 404。R3 按首次出现顺序去重，以唯一 ID 计数。D1、D2、D3 分别定位赋值反转、提前提交和计数分母错误。抽取 `_flow_comparisons` 后，同一输入的输出 SHA-256 一致。实验提交 `e2626938…` 保存在独立归档，批量接口不计入主仓的 61 个 API。"),
-        ("性能和依赖升级结果能否推广到其他仓库？",
-         f"这是固定案例的一次测量，不是线上延迟承诺。核心 {d.core:,.2f} ms，另加离线导出 {d.ms[-1]:.2f} ms。构建对比来自第五章 CI，依赖安装、编译、测试、打包依次为 "
-         + " / ".join(f"{v:.3f}" for v in d.stages[0]) + " 秒，第二轮为 "
-         + " / ".join(f"{v:.3f}" for v in d.stages[1])
-         + " 秒。Dependabot PR #6 验证了 Vite 7.3.6 到 7.3.8 的补丁，高危项由 1 降为 0，仍有 8 项中危。验证 PR #12 修复行号异常，57 项后端测试通过。验证通过与正式合并是两个环节。"),
-    ]
-
-
-def clock(seconds):
-    return f"{seconds//60:02d}:{seconds%60:02d}"
-
-
-def speech_size(talk):
-    return len(re.sub(r"\s+", "", "".join(t.text+t.bridge for t in talk)))
-
-
-def write_script(talk, d):
-    out = ["# Impact-Trace-LLM 项目汇报讲稿", "", "## 总览与时间分配", "",
-           f"全程 **9 分钟（540 秒）**，共 14 页。口播与过渡共 {speech_size(talk):,} 字符，含标点，不计空白和操作提示。答辩问答另计。", "",
-           "主线围绕一个审核决定展开。TinyDB 跳过缺失编号后，调用者会走哪条路径，已有测试是否覆盖了关键调用？第 10 页切换到重复编号的独立示例，第 12 页另讲第五章受控实验。", "",
-           "| 页码 | 画面主题 | 建议时长 | 累计时间段 |", "| ---: | --- | ---: | :---: |"]
-    elapsed = 0
-    for n, t in enumerate(talk, 1):
-        out.append(f"| {n:02d} | {t.title} | {t.seconds} 秒 | {clock(elapsed)}–{clock(elapsed+t.seconds)} |")
-        elapsed += t.seconds
-    out.extend(["| | **合计** | **540 秒** | **09:00** |", "", "## 逐页讲稿"])
-    for n, t in enumerate(talk, 1):
-        out.extend(["", f"### 第 {n} 页　{t.title}", "", f"**建议时长**　{t.seconds} 秒", "",
-                    "**画面看点/操作节奏**　"+t.cue, "", "**完整口播文稿**", "", t.text, "",
-                    "**过渡衔接句**　"+t.bridge])
-    out.extend(["", "## 常见答辩 Q&A 应对预案"])
-    for n, (q, a) in enumerate(qa(d), 1):
-        out.extend(["", f"### {n}. {q}", "", a])
-    out.extend(["", "## 现场备查", "",
-                f"- 案例 B 的完整提交为 `{d.bench['case']['baseSha']}` → `{d.bench['case']['headSha']}`，对应 PR #616，Fixes #591。",
-                "- [基准 JSON](generated/ppt-assets/tinydb-benchmark.json) 记录导入前状态。第 9 页来自[同版 Cobertura 导入截图](generated/ppt-assets/screenshots/07-checks-coverage.png)。",
-                "- [课程门禁](generated/ppt-assets/coverage-gate.json) 与[主仓验收表](../docs/verification-evidence.md)记录平台自身的覆盖率。[第五章数据](../tmp/chapter5-completion/metrics.json)单独统计构建与审计。",
-                "- 调用链的关键字段为 `distance=1`、`alsoChanged=True`、`revision=\"head\"`，锚点为 `tinydb/table.py:L566-L606`。三个变更方法的 `hasEdgeChanges` 均为真。",
-                "- 契约初审针对 `d785cf8`，列出 P1、P2 各 5 项。终版修复见 `32b8b2d`。这里的 P1/P2 缺陷等级与第 13 页建议的规划顺序含义不同。",
-                "- [演示步骤与实验记录](../docs/demo-scenario.md)、[架构决策](../docs/adr/0001-mvp-technology.md)、[路线图](../docs/roadmap.md)和[交付说明](../README.md)可供追问时核对。跨机部署应配置 `IMPACT_PUBLIC_URL`，归档前检查所选提交。"])
-    SCRIPT.write_text("\n".join(out)+"\n", encoding="utf-8", newline="\n")
-
-
-def build_ppt(d, talk):
-    p = Presentation()
-    p.slide_width, p.slide_height = Inches(W), Inches(H)
-    p.core_properties.title = "Impact-Trace-LLM 项目汇报"
-    p.core_properties.subject = "基于 LLM 与代码知识图谱的软件变更影响与 Git 审阅工作台"
-    p.core_properties.author = "Impact-Trace-LLM"
-    p.core_properties.language = "zh-CN"
-    p.core_properties.comments = ""
-    p._element.set("autoCompressPictures", "0")
-    opening(p, d)
-    motivation(p, talk)
-    panorama(p, talk, d)
-    architecture(p, talk)
-    algorithms(p, talk, d)
-    demos(p, talk, d)
-    quality(p, talk, d)
-    performance(p, talk, d)
-    roadmap(p, talk, d)
-    closing(p, d)
-    elapsed = 0
-    for slide, t in zip(p.slides, talk, strict=True):
-        slide.notes_slide.notes_text_frame.text = (
-            f"建议 {t.seconds} 秒  ·  {clock(elapsed)}–{clock(elapsed+t.seconds)}\n"
-            f"{t.key}\n{t.cue}\n衔接　{t.bridge}\n依据　{t.source}")
-        for paragraph in slide.notes_slide.notes_text_frame.paragraphs:
-            for run in paragraph.runs:
-                set_font(run, 12, NAVY, False)
-        elapsed += t.seconds
-    # 固定 ZIP 元数据，重建时不因当前时间改变演示文稿；不落地临时包。
-    original = io.BytesIO()
-    p.save(original)
-    with ZipFile(original) as source, ZipFile(PPT, "w", ZIP_DEFLATED) as dest:
-        for entry in source.namelist():
-            info = ZipInfo(entry, (2026, 12, 29, 0, 0, 0))
-            dest.writestr(info, source.read(entry), compress_type=ZIP_DEFLATED)
-
-
-@lru_cache(maxsize=64)
-def measure_font(points, bold):
-    # 8 倍采样，缩小到点。Pillow 用真实中文字形、数字、英文与标点的前进宽度。
-    return ImageFont.truetype(str(BOLD if bold else REGULAR), round(points * 8))
-
-
-def measure_frame(obj):
-    tf = obj.text_frame
-    usable = (obj.width-tf.margin_left-tf.margin_right) / 12700
-    needed = (tf.margin_top+tf.margin_bottom) / 12700
-    lines = 0
-    for p in tf.paragraphs:
-        ink, line_width, n = 0, 0, 1
-        for run in p.runs:
-            f = measure_font(run.font.size.pt, bool(run.font.bold))
-            ink = max(ink, sum(f.getmetrics())/8)
-            for token in re.findall(r"[A-Za-z0-9_]+(?:[./-][A-Za-z0-9_]+)*|.", run.text):
-                advance = f.getlength(token)/8
-                if advance > usable:
-                    raise ValueError(f"单词超宽 {token}")
-                if line_width + advance > usable:
-                    n += 1
-                    line_width = 0
-                line_width += advance
-        space = p.line_spacing
-        leading = space.pt if hasattr(space, "pt") else ink*(space or 1)
-        needed += max(ink, leading) + (n-1)*leading
-        needed += ((p.space_before or 0) + (p.space_after or 0))/12700
-        lines += n
-    return needed, lines
-
-
-def overlaps(a, b):
-    return (max(a.left, b.left) < min(a.left+a.width, b.left+b.width)
-            and max(a.top, b.top) < min(a.top+a.height, b.top+b.height))
+def intersects(a, b):
+    return min(a[2], b[2]) > max(a[0], b[0]) and min(a[3], b[3]) > max(a[1], b[1])
 
 
 def contains(a, b):
-    return (a.left <= b.left and a.top <= b.top and a.left+a.width >= b.left+b.width
-            and a.top+a.height >= b.top+b.height)
+    return a[0] <= b[0] and a[1] <= b[1] and a[2] >= b[2] and a[3] >= b[3]
 
 
-def verify_presentation(pptx_path):
-    """重新打开已落盘的 PPTX，检查媒体内容、文字、备注、几何关系和配套讲稿。"""
-    deck = Presentation(pptx_path)
-    errors, charts, seen, pages = [], {}, [], []
-    marker = re.compile(r"\b(?:TODO|TBD|Lorem|FIXME|placeholder)\b|单击此处|点击添加|待填写", re.I)
-    max_ratio, comparisons, num_text, num_shapes = 0, 0, 0, 0
+class Chart:
+    """以像素为坐标，排版和验收共用同一套 TrueType 字形外接框。"""
 
-    def check(test, msg):
-        if not test:
-            errors.append(msg)
+    def __init__(self, name):
+        self.name = name
+        self.image = Image.new("RGB", CHART_SIZES[name], WHITE)
+        self.draw = ImageDraw.Draw(self.image)
+        self.labels = []
+        self.errors = []
 
-    width, height = deck.slide_width, deck.slide_height
-    check(len(deck.slides) == 14, "页数应为 14")
-    check((width, height) == (Inches(W), Inches(H)), "幻灯片尺寸错误")
-    check(not GLYPH_WARNINGS, "中文缺字 " + str(GLYPH_WARNINGS))
-    for name, inches in CHART_SIZES.items():
-        try:
-            with Image.open(CHARTS / name) as im:
-                dpi = im.info.get("dpi", (0, 0))
-                contrast = ImageStat.Stat(im.convert("L")).stddev[0]
-                charts[name] = dict(pixels=im.size, dpi=[round(v, 2) for v in dpi],
-                                    stddev=round(contrast, 2))
-                check(im.format == "PNG" and im.size == tuple(round(v*DPI) for v in inches),
-                      name+" 格式或像素不足")
-                check(all(abs(v-DPI) < .1 for v in dpi), name+" 不是 300 DPI")
-                check(contrast > 8, name+" 图像近似空白")
-        except OSError as exc:
-            errors.append(f"{name} 文件无效 {exc}")
-    notes_durations = []
-    expected = {1: [shot(1)], 4: [CHARTS/"arch-diagram.png"], 6: [shot(2), shot(3)],
-                7: [shot(4)], 8: [shot(5), shot(6)], 9: [shot(7)], 10: [shot(8), shot(9)],
-                11: [CHARTS/"coverage-chart.png", shot(10)], 12: [CHARTS/"benchmark-chart.png"]}
-    for n, slide in enumerate(deck.slides, 1):
-        prefix = f"第 {n} 页 "
-        before = len(errors)
-        notes = slide.notes_slide.notes_text_frame.text if slide.has_notes_slide else ""
-        time = re.search(r"建议 (\d+) 秒", notes)
-        check(time and len(notes.splitlines()) >= 3 and not marker.search(notes), prefix+"备注不完整")
-        notes_durations.append(int(time[1]) if time else 0)
-        shapes = list(slide.shapes)
-        num_shapes += len(shapes)
-        texts, pics, plates = [], [], set()
-        for obj in shapes:
-            name = prefix+obj.name
-            check(0 <= obj.left <= obj.left+obj.width <= width and
-                  0 <= obj.top <= obj.top+obj.height <= height, name+" 越界")
+    def box(self, rect, color, radius=0):
+        require(contains((0, 0, *self.image.size), rect), f"{self.name} 图元越界 {rect}")
+        self.draw.rounded_rectangle(rect, radius, color)
+
+    def label(self, x, y, value, size, color=INK, bold=False, align="left", region=None):
+        f = font(size, bold)
+        ax, ay, bx, by = self.draw.textbbox((0, 0), value, font=f)
+        offset = {"left": 0, "center": .5, "right": 1}[align]
+        pos = (round(x-ax-(bx-ax)*offset), round(y-(ay+by)/2))
+        r = self.draw.textbbox(pos, value, font=f)
+        padded = (r[0]-4, r[1]-4, r[2]+4, r[3]+4)
+        if not contains(region or (0, 0, *self.image.size), padded):
+            self.errors.append(f"越界 {value} {r}")
+        for other, bounds in self.labels:
+            if intersects(padded, bounds):
+                self.errors.append(f"文字相交 {value} / {other}")
+        missing = sorted({ch for ch in value if ord(ch) not in cmap(bold)})
+        if missing:
+            self.errors.append(f"缺字 {missing}")
+        self.draw.text(pos, value, font=f, fill=color)
+        self.labels.append((value, padded))
+
+    def png(self):
+        buf = io.BytesIO()
+        self.image.save(buf, format="PNG", dpi=(DPI, DPI))
+        return buf.getvalue()
+
+
+def architecture_chart(d):
+    c = Chart(ARCH)
+    rows = [
+        ("交互展示层", "Vue 3 + TypeScript", "Dagre + SVG 绘图，工作台可切换纯黑和浅色主题"),
+        ("应用与契约层", f"FastAPI · {d.routes} 个 API 路由",
+         f"双层 RBAC 管理角色与仓库权限，SQLite 保存 {d.business} 张业务表"),
+        ("静态分析与图引擎层", "Python AST + Kotlin Tree-sitter",
+         "直接读取 Git 对象，构建调用图并对比双版 CFG"),
+        ("增强服务与交付层", "多协议 LLM 接入", "导入覆盖率，脱敏导出报告，使用 Docker 和 CI 交付"),
+    ]
+    c.box((119, 186, 128, 1290), "#BBD4F7")
+    for j, (layer, tech, text) in enumerate(rows):
+        y = 25+365*j
+        area = (245, y, 2326, y+326)
+        c.box(area, "#F1F6FD" if j % 2 == 0 else "#F0F9F9", 36)
+        color = BLUE if j % 2 == 0 else TEAL
+        c.box((47, y+87, 199, y+239), color, 76)
+        c.label(123, y+163, f"{j+1:02d}", 56, WHITE, True, "center")
+        c.label(318, y+98, layer, 68, INK, True, region=area)
+        c.label(2255, y+98, tech, 56, color, True, "right", area)
+        c.label(318, y+230, text, 56, TEXT, region=area)
+    c.box((25, 1510, 2326, 1715), "#102A4E", 32)
+    c.label(1176, 1612, "权限隔离   ·   固定提交锚点   ·   审阅冻结   ·   脱敏导出", 58, WHITE, True, "center")
+    return c
+
+
+def coverage_chart(d):
+    c = Chart(COV)
+    c.label(46, 75, "平台源码覆盖率", 61, INK, True)
+    c.label(1829, 76, f"课程行覆盖率门禁  {d.limit:.1f}%", 49, RED, True, "right")
+    c.box((44, 148, 1830, 152), LINE)
+    c.box((44, 496, 1830, 499), LINE)
+    x0, width = 642, 700
+    gate = x0+round(width*d.limit/100)
+    for i, (name, s, gap) in enumerate(zip(("后端", "前端"), d.sides, d.gaps)):
+        y = 253+346*i
+        c.label(46, y+3, name, 59, INK, True)
+        c.label(211, y+4, f"+{gap:.2f}pp", 47, BLUE, True)
+        c.label(46, y+131, f"{s['tests_passed']} passed / {s['test_files']} 文件", 42, GRAY)
+        for j, (k, item, color) in enumerate((("lines", "行", BLUE), ("branches", "分支", TEAL))):
+            metric = s[k]
+            cy = y+135*j
+            c.label(555, cy, item, 47, color, True, "center")
+            c.box((x0, cy-35, x0+width, cy+35), "#EDF2F8", 10)
+            c.box((x0, cy-35, x0+round(width*metric["pct"]/100), cy+35), color, 10)
+            c.label(1551, cy, f"{metric['pct']:.2f}%", 48, INK, True, "right")
+            c.label(1830, cy, f"{metric['covered']}/{metric['total']}", 41, TEXT, False, "right")
+            if not j:   # 分支覆盖率另报，不画行门禁线。
+                c.box((gate-10, cy-64, gate+10, cy+64), WHITE)
+                c.box((gate-6, cy-63, gate+6, cy+63), RED)
+    return c
+
+
+def benchmark_chart(d):
+    c = Chart(PERF)
+    c.box((1445, 42, 1449, 830), LINE)
+    c.label(42, 67, "真实仓库实测耗时", 59, INK, True)
+    c.label(1395, 68, "文件数按生产代码统计", 42, GRAY, False, "right")
+    left = (
+        (d.desktop["repo_name"], f"Kotlin · {d.dw} 万行", "冷构建拓扑", d.desktop, d.ds, BLUE),
+        ("TinyDB 案例 B", "解析、拓扑、影响与导出", "新版", d.head_metrics, d.total/1000, TEAL),
+        (d.nn["repo_name"], f"Python · {d.nw} 万行", "冷构建拓扑", d.nn, d.ns, BLUE),
+    )
+    for i, (name, what, kind, repo, t, color) in enumerate(left):
+        y = 184+235*i
+        c.label(42, y, name, 51, INK, True)
+        c.label(1396, y, f"{t:.2f} s", 55, color, True, "right")
+        c.box((44, y+53, 1395, y+88), "#EBF0F6", 12)
+        c.box((44, y+53, 44+round(t/8*1351), y+88), color, 12)
+        c.label(43, y+148, f"{what}  ·  {kind}  ·  {repo['files']} 文件 / {repo['lines']:,} 行", 43, TEXT)
+
+    c.label(1504, 67, "独立 CI 构建耗时", 59, INK, True)
+    c.label(2924, 67, f"-{d.saved:.1f}%", 63, TEAL, True, "right")
+    colors = ("#7896BF", "#205FD1", "#008986", "#F28D2A")
+    for j, text in enumerate(("安装", "编译", "测试", "打包")):
+        x = 1508+354*j
+        c.box((x, 157, x+42, 199), colors[j], 6)
+        c.label(x+64, 178, text, 45, TEXT, True)
+    for i, (name, total, phases) in enumerate(zip(("干净构建", "复用依赖"), (d.clean, d.repeat), d.builds)):
+        y = 291+245*i
+        c.label(1505, y, name, 49, INK, True)
+        c.label(2926, y, f"{total:.3f} s", 52, BLUE if not i else TEAL, True, "right")
+        start = 1508
+        for j, (t, color) in enumerate(zip(phases, colors)):
+            end = 1508+round(sum(phases[:j+1])/d.clean*1416)
+            if t:
+                c.box((start, y+52, end-1, y+110), color)
+            start = end
+            c.label(1508+354*j, y+165, f"{t:.3f} s" if t else "复用", 44, TEXT)
+    c.box((1505, 753, 2926, 848), "#E6F7F4", 14)
+    c.label(2216, 801, f"ZIP {d.zip_size:,} B 与 {d.dist} 个 dist 文件的 SHA-256 100% 一致", 43, TEAL, True, "center")
+    return c
+
+
+def charts(d):
+    for render in (architecture_chart, coverage_chart, benchmark_chart):
+        yield render(d)
+
+
+def make_charts(d):
+    CHARTS.mkdir(exist_ok=True)
+    for chart in charts(d):
+        source(chart.name).write_bytes(chart.png())
+
+
+@dataclass(frozen=True)
+class Page:
+    title: str
+    seconds: int
+    speech: str
+    cue: str
+    operation: int = 0
+    path: str = ""
+    facts: str = ""
+
+
+def pages(d):
+    a, n, t = d.desktop, d.nn, d.tests
+    p, g, f, e = d.stages
+    back, front = d.sides
+    return [
+        Page(PRODUCT, 20,
+             "各位老师、同学，大家好。我平时维护一个 Kotlin 桌面应用和一个 Python 项目。改完一段代码，我常常得沿着调用关系往回翻。为了让这一步快一点，我做了 Impact-Trace-LLM。",
+             "指向首页左侧的更新函数，沿上方连线移到它的调用方。"),
+        Page("项目起因与课程目标", 34,
+             f"左边是我平时维护的两个仓库。LimingjieDesktop 有 {d.dw} 万行 Kotlin 代码。"
+             "从界面一路翻到数据库，中间会经过好几个模块。光看目录，很难把表之间的关系连起来。"
+             f"LimingjieNN 有 {d.nw} 万行 Python 代码。改完一个函数，我还得把受影响的调用方和测试记录找出来，交给审阅的人。"
+             "所以我把读代码和审阅改动放在了同一个工作台里。",
+             "从左边两个项目移到右表，点出 Web 系统、十项功能、五个账号和行覆盖率。",
+             facts=f"两个仓库的统计版本分别为 {d.dsha} 和 {d.nsha}。课程要求前后端行覆盖率分别达到 {d.limit:.1f}%。"),
+        Page("系统架构与技术选型", 37,
+             "这张图从上往下读。后端把模块和调用关系整理成节点和边，前端用 Dagre 排位置，用 SVG 画出来。"
+             "这样，选中节点、按键操作和页面上其他控件可以共用一套样式。"
+             "读取旧版本时，我让 Git 直接读提交对象，工作区里的文件保持原样。"
+             "分析结果先写入 SQLite。需要解释某段代码时，再把对应的上下文交给模型。整个审阅和导出过程都可以单独运行。",
+             "沿左侧四层图向下，讲到 Git 时指向右侧第二张卡片。",
+             facts=f"FastAPI 提供 {d.routes} 个 API 路由，SQLite 有 {d.business} 张业务表。分支比较取 merge-base，仓库级 RLock 串行处理写操作。"),
+        Page("核心机制：影响传播、控制流对比与容错设计", 44,
+             "我在这里做了三个处理。第一，旧版和新版各建一张调用图，从改过的函数往回找，最后合并最短路径。"
+             "这样就不会把两个版本的调用拼成一条路径。调用方自己也改过，结果里照样能看到它。"
+             "第二，把函数里的判断和跳转画成控制流图。先配对节点，再比较条件相同的边，旧图上就能标出变化。"
+             "第三，模型引用源码时，平台会按提交核对路径和行号。模型调用失败时，原来的静态报告仍然可以打开。",
+             "分别指向最短路径、旧图标红和冻结状态。停在最短路径上，引出后面的 TinyDB 案例。",
+             facts="Python 的 _owned_nodes 遍历当前作用域。签署后再次请求原地解读，接口返回 HTTP 409，重新分析会生成关联任务。"),
+        Page("现场演示主线与账号分工", 29,
+             "下面我切到浏览器。先用 Student1 把两个项目接进来，顺着架构图找到源码。"
+             "接着换三个账号，对比同一个侧边栏里能看到的仓库。"
+             "最后我会打开 TinyDB 的一条真实改动，从调用方追到具体的一行代码，再交给 Teacher1 签署。上面六步对应课程的十项功能。",
+             f"表中的五个演示账号统一使用密码 {PASSWORD}。准备好各角色独立的浏览器会话、两条仓库链接、已绑定版本的问答示例和案例 B 的 XML。",
+             facts="仓库范围列只列两个自维护项目。TinyDB 案例单独授权，Teacher1 在开发副本中具有审阅签署权限。"),
+        Page("现场演示①：登录首页与 GitHub 实时拉取双仓库（F1–F3）", 43,
+             "登录页左边可以先点一下调用关系，右边是账号入口。现在我用 Student1 登录。"
+             "接入仓库时，贴上 GitHub 链接，平台就会克隆代码。两个仓库都出现在左边，点名字就能切换。"
+             "我再打开新建分析，同步一下远端分支。这里执行的是 Git fetch，本地正在写的代码会留在原处。",
+             f"用 Student1 / {PASSWORD} 登录本地演示工作台。点左侧「接入仓库」，选「GitHub / Git 链接」，分别粘贴 LimingjieDesktop、LimingjieNN 的地址并点「确认接入」。"
+             "鼠标指向左栏两个仓库，切换后回到 LimingjieDesktop。在「合并请求」点「新建分析」，选 Pull Request，点「同步远端分支」。回到「架构拓扑」。",
+             30, f"Student1 / {PASSWORD} 登录 → 点「接入仓库」和「GitHub / Git 链接」→ 分别粘贴双仓地址并确认克隆\n"
+                 "指向左栏的 LimingjieDesktop 和 LimingjieNN → 切换双仓 → 在新建分析里点「同步远端分支」",
+             "已接入的演示环境可用现有双仓展示切换和同步。克隆耗时随网络变化，讲解时可切到已准备好的同版本工作台。"),
+        Page("现场演示②：10 万行项目分层拆解与数据库表关系（F4 & F7）", 38,
+             f"现在看桌面端。全仓有 {a['l1_module_count']} 个一级模块，我双击「{d.hub_name}」，"
+             f"画布上就只剩这个模块里的 {d.hub['submodule_count']} 个子域。"
+             f"全仓一共有 {a['l2_subdomain_count']} 个子域。再切到数据模型，大家看底部这张 accounts 表。"
+             f"沿着外键往上看，就能找到和账号关联的记录。这张图一共画出了 {d.tables} 张 Room 表和 {d.keys} 条外键。",
+             f"Student1 打开 LimingjieDesktop。双击左侧「{d.hub_name}」，鼠标指向中间的「界面交互」。"
+             f"点「数据模型拓扑」，选择「纵向 TB」和「适应画布」。指向下方 {d.account} 主表，沿外键向上移动。",
+             21, f"Student1 在 LimingjieDesktop 双击「{d.hub_name}」→ 指向 L2 子域「界面交互」\n"
+                 f"切到「数据模型拓扑」→ 选「纵向 TB」→ 指向底部 {d.account} 主表和图中的 {d.keys} 条外键连线",
+             f"{d.dsha} 版本有 {a['files']} 个生产文件、{a['test_files']} 个测试文件、{a['lines']:,} 行代码和 {a['l3_node_count']} 个 L3 节点。冷构建耗时 {a['build_time_ms']:,.2f} ms。"),
+        Page("现场演示③：Python 项目代码浏览与自然对话问答（F4 & F8）", 36,
+             f"切到 LimingjieNN，我打开 critic.py。第 {d.critic} 行是多头注意力类的定义。"
+             "点行号旁边的加号，右边就带上了这个文件、这行代码和当前提交。"
+             "我可以先让模型解释这段实现，再接着追问它的调用方。点回答里的源码位置就能跳回去。"
+             "要留给同学一起看的内容，我会写在旁边的问题批注里。",
+             f"Student1 在左栏选 LimingjieNN，点「代码仓库」，搜索 critic.py 并打开 {d.path}。点第 {d.critic} 行旁的加号，"
+             f"在「问答与批注」选「对话问答」。鼠标指向右上角 {d.nsha} 和底部焦点，展示快捷提问，展开预备的多轮会话并点源码锚点，再切到「问题批注」。",
+             23, f"Student1 切到 LimingjieNN → 点「代码仓库」→ 打开 critic.py 第 {d.critic} 行 → 展开「问答与批注」\n"
+                 f"指向右侧固定版本 {d.nsha} → 展示多轮对话 → 点击回答里的源码锚点，跳回对应行",
+             f"{n['files']} 个生产文件、{n['test_files']} 个测试文件、{n['lines']:,} 行代码，{n['l1_module_count']} 个 L1 模块、{n['l2_subdomain_count']} 个 L2 子域、{d.deps} 对文件依赖。冷构建耗时 {n['build_time_ms']:,.2f} ms。"),
+        Page("现场演示④：五账号分级权限与仓库访问隔离（F1 & F2）", 37,
+             "这里我用 Admin 打开成员与权限。上面选仓库，下面给每个成员分配维护、协作或只读权限。"
+             "大家看左侧。换到 Student2，只剩下 Python 项目。换到 Teacher2，只有桌面端，而且只能浏览。"
+             "Student1 维护两个仓库，自己的改动交给 Teacher1 审阅。这样，提交代码和签署意见就分给了两个人。",
+             f"切到 Admin / {PASSWORD}，点击右上角「成员与权限」。先指向「全局用户管理」，再点「仓库成员权限」，选中仓库，展开成员旁的下拉框展示三级权限。"
+             "切到已按分工配置的 Student2 和 Teacher2 会话，鼠标分别指向左侧唯一的仓库，再指向 Teacher2 的只读工作台。",
+             23, f"Admin / {PASSWORD} 打开「成员与权限」→ 选仓库，展开权限列表 → 切 Student2，指向左侧的 LimingjieNN\n"
+                 "再切 Teacher2 → 指向左栏唯一的 LimingjieDesktop，展示只读视图",
+             "弹窗展示分配入口。切换账号时以演示环境的仓库分工为准。Admin 同时管理全局账号和 AI 模型配置。"),
+        Page("现场演示⑤：固定双提交对比与调用影响链追踪（F5 & F6）", 42,
+             f"接下来我换成浅色主题，打开 TinyDB 的公开改动，PR {d.pr}。这次改动让更新和删除操作跳过已经不存在的文档 ID。"
+             "请看图下面这条线。左边的 update 改了，向上找一层就找到调用它的 upsert。"
+             "旁边写着「自身也有改动」。点一下就到新版源码。另一个名字很像的 update_multiple，内部更新的是字典，平台把这次同名调用排除了。",
+             f"回到 Student1，切换浅色主题。在 TinyDB 的「合并请求」打开任务 #1「更新和删除时跳过缺失的文档 ID」，核对 {d.pair}。"
+             f"点「影响与总览」，鼠标从红色「本地存储」移到下方的 {d.chain}。指向「自身也有改动」，点新版第 {d.impact['anchor']['line']} 行的链接，查看源码后返回任务。",
+             25, "Student1 切到 TinyDB → 打开任务 #1「影响与总览」→ 指向红色的「本地存储」模块\n"
+                 f"沿下方的 {d.chain} 找到「自身也有改动」→ 点新版第 {d.impact['anchor']['line']} 行跳回源码",
+             f"{d.location}，distance={d.impact['distance']}，alsoChanged={d.impact['alsoChanged']}。调用发生在 L{d.missing}。"),
+        Page("现场演示⑥：函数前后流程图 Diff 与旧图标红（F7 进阶）", 37,
+             "还是这条任务。我把 update 的两版流程图并排打开，左边是旧版，右边是新版。"
+             "放大中间这一段，两边会一起动。新版先从请求的 ID 里挑出确实存在的记录，再逐条更新。"
+             "切到旧图标红，就能单独看原来的路径。点一个红色节点，可以回到旧代码里核对当时的处理方式。",
+             "Student1 留在 TinyDB 任务 #1。点「前后流程图 Diff」，选 Table.update 和「前后对照」。"
+             "放大双图，鼠标指向中间的条件分支并展示联动高亮。点「旧图标红」，指向红色节点与删除连线，点击节点跳回旧版源码。",
+             21, "Student1 在任务 #1 点「前后流程图 Diff」→ 选 Table.update → 同步缩放，指向两侧联动高亮的节点\n"
+                 "切「旧图标红」→ 指向修改节点和删除的连线 → 点节点跳回旧版源码行",
+             "。".join(f"Table.{k} 为 {d.flow(k)}" for k in d.graphs)+"。"),
+        Page("现场演示⑦：覆盖率导入、AI 修改记录与双角色审阅导出（F8–F10）", 55,
+             f"现在我导入同一提交的 Cobertura 报告。这个范围里有 {d.count} 行可执行代码发生变化，测试跑到了 {d.hit} 行，覆盖率是 {d.changed}。"
+             f"点开 L{d.missing}，恰好就是刚才 upsert 调用 update 的地方。下面左边是仓库里已有的测试，右边是建议补充的测试。"
+             "再看开发副本里的第二个任务。需求是重复的 ID 只处理一次。这里保留了原始要求和操作记录。"
+             "现在由 Teacher1 签署通过。我切回开发者，原报告已经冻结。重新分析会另建任务，这份签过字的记录可以脱敏导出。",
+             f"Student1 在任务 #1 打开「检查与覆盖率」，点「导入覆盖率报告」，选择 {d.head} 的案例 B 局部 Cobertura XML 并提交。"
+             f"鼠标指向「版本匹配」和 {d.changed}，点右侧 L{d.missing}，返回后指向下方左右两栏。"
+             "切到「TinyDB · 开发副本」任务 #2，指向「AI 修改记录」的原始要求和 raw_log。"
+             "用 Teacher1 打开同一任务，点「审阅签署」，选「通过」，按实际情况手动记录测试状态、填写意见并提交。"
+             "切回 Student1 刷新，指向顶部冻结提示和下方签名，点「导出 Markdown」和「导出 JSON」。",
+             40, f"Student1 在「检查与覆盖率」导入 XML → 点 L{d.missing} → 切到开发副本任务 #2，指向「AI 修改记录」\n"
+                 "切 Teacher1 签署通过 → 回到 Student1 指向冻结提示 → 点顶部导出 Markdown / JSON",
+             f"图左统计 {d.scope}，{d.scope_values}。静态关联 {t['total']} 项，其中新增回归测试 {t['changedTestCount']} 项，静态调用线索 {t['staticCallTestCount']} 项。"
+             "图右记录来源和缺失阶段与原始日志一同保留，测试状态标注「手动记录，平台未执行」。已签署的演示副本可直接查看签名和冻结提示。"),
+        Page("工程质量验证：测试覆盖率、性能与响应式适配", 58,
+             f"刚才展示的是 TinyDB 的变更行。现在看平台自己的测试。前后端共通过 {d.passed} 项单元测试。"
+             f"后端行覆盖率 {d.bl:.2f}%，前端 {d.fl:.2f}%，都超过了课程要求的 {d.limit:g}%。分支覆盖率单独列在绿色的两根柱子上。"
+             "我还用独立端口和临时数据库跑了浏览器验收，走了一遍开发者提交、审核者签署的流程。"
+             f"看下方，两个自用仓库首次建图分别用了 {d.ds:.2f} 秒和 {d.ns:.2f} 秒。TinyDB 从解析到导出用了 {d.total/1000:.2f} 秒。"
+             f"右下角这组构建复用了依赖，耗时缩短了 {d.saved:.1f}%，两次产物的哈希一致。右边是手机页面，模块改成了上下排列。",
+             f"先指左上的红线，再沿下方两张图从左到右读。最后指向 {d.phone} 窄屏中的「纵向 TB」和两个模块。",
+             facts=f"后端 {back['test_files']} 个文件、{back['tests_passed']} 项通过，行 {frac(back['lines'])}，分支 {d.bb:.2f}%（{frac(back['branches'])}）。"
+                   f"前端 {front['test_files']} 个文件、{front['tests_passed']} 项通过，行 {frac(front['lines'])}，分支 {d.fb:.2f}%（{frac(front['branches'])}）。共 {d.files} 个文件。\n"
+                   f"TinyDB 两版解析 {p:.2f} ms，拓扑 {g:.2f} ms，影响与 CFG 分析 {f:.2f} ms，核心合计 {d.core/1000:.2f} 秒。"
+                   f"离线脱敏导出 {e:.2f} ms，全程 {d.total:,.2f} ms。独立 CI 干净构建 {d.clean:.3f} 秒，复用依赖 {d.repeat:.3f} 秒。"),
+        Page("项目总结与后续扩展方向", 30,
+             f"刚才从 update 找到 upsert，又在第 {d.missing} 行看到了测试没跑到的那次调用。把这一行交给同学复查，比发一整份代码差异更清楚。"
+             "整套系统用一条 Docker 命令就能启动。接下来我想加上 TypeScript 和 JavaScript 解析，接入远端 PR，再把几次审阅的结果并排放在一起。感谢各位老师和同学，欢迎交流指导。",
+             f"指向底部部署命令 {DEPLOY} 和仓库地址，停留在本页进入答辩。"),
+    ]
+
+
+
+def questions(d):
+    t = d.tests
+    return [
+        ("两版调用图分开搜索有什么好处？",
+         f"旧版和新版分别做反向 BFS，可以避免把两个时期的边拼成一条路径。合并时保留最短路径。{d.chain} 只有 {d.impact['distance']} 跳，upsert 自己也改过，所以报告同时标记 alsoChanged。"),
+        ("同名的 update 调用如何区分？",
+         f"_owned_nodes 在遇到嵌套函数时停止下钻。Table.update_multiple 内部处理的是字典的 dict.update，外层不会多出一条指向 Table.update 的边。真正的调用可以在新版 tinydb/table.py 的 L{d.missing} 看到。"),
+        ("前后流程图怎样判断一条边发生了变化？",
+         f"我先配对两版节点，再按起点、终点、标签和条件匹配连线。端点对应、条件变化的边会标成修改。以 Table.update 为例，两版分别是 {d.flow('update')}，点旧图的节点能核对源码。"),
+        ("模型给出的解释和已签署的报告怎样保持一致？",
+         "静态结果先保存，解释里的路径和行号按固定 SHA 核验。签署后原地解读请求返回 HTTP 409。重新分析会生成关联任务，原签名和原报告继续保留。"),
+        (f"TinyDB 的 {d.changed} 和课程门禁用的是同一组数据吗？",
+         f"TinyDB 统计 {d.scope} 中的 {d.count} 个变更可执行行，覆盖 {d.hit} 行。下方 {t['total']} 项是静态测试线索，其中 {t['changedTestCount']} 项是新增回归测试。课程门禁看平台前后端各自的源码行覆盖率，分别是 {d.bl:.2f}% 和 {d.fl:.2f}%。"),
+        ("复用依赖后节省了哪一步，怎样核对产物？",
+         f"第一轮安装花了 {d.builds[0][0]:.3f} 秒。第二轮沿用依赖，重新编译、测试和打包，总耗时从 {d.clean:.3f} 秒降到 {d.repeat:.3f} 秒，缩短 {d.saved:.1f}%。两份 ZIP 均为 {d.zip_size:,} B，ZIP 和 {d.dist} 个 dist 文件逐一比对，SHA-256 全部一致。"),
+    ]
+
+
+def clock(n):
+    return f"{n//60:02d}:{n%60:02d}"
+
+
+def schedule(plan):
+    start = 0
+    for i, p in enumerate(plan, 1):
+        yield i, p, f"{clock(start)}–{clock(start+p.seconds)}"
+        start += p.seconds
+
+
+def notes(p, span):
+    label = f"现场浏览器实操动作（约 {p.operation} 秒，边讲边操作）" if p.operation else "投屏提示"
+    value = f"{p.title}\n建议 {p.seconds} 秒  ·  {span}\n\n{p.speech}\n\n{label}\n{p.cue}"
+    return value + ("\n\n备查\n"+p.facts if p.facts else "")
+
+
+def manuscript(d, plan):
+    total = sum(p.seconds for p in plan)
+    rows = ["# Impact-Trace-LLM 课程汇报讲稿", SUBTITLE, "## 时间安排",
+            f"共 {len(plan)} 页，{total//60} 分钟（{total} 秒）。第 6–12 页边讲边操作，操作用时已计入各页。答辩单独计时。"]
+    table = ["| 页码 | 标题 | 起止时间 | 用时 |", "| ---: | --- | --- | ---: |"]
+    for i, p, span in schedule(plan):
+        table.append(f"| {i} | {p.title} | {span} | {p.seconds} 秒 |")
+    rows.append("\n".join(table))
+    rows.extend(["**上台前准备**",
+                 f"用本地工作台，五个账号的演示密码都是 {PASSWORD}。为每个角色准备独立浏览器会话。备好两个仓库的 GitHub 链接、固定提交上的问答记录和 {d.scope} 的覆盖率 XML。"
+                 "在 TinyDB 准备历史双提交任务 #1，在开发副本准备可以签署的任务 #2。切回开发者视角就能展示签署后的页面。"])
+    for i, p, span in schedule(plan):
+        rows.extend([f"## 第 {i} 页 · {p.title}", f"**{span} · {p.seconds} 秒**", "**口播**", p.speech])
+        if p.operation:
+            rows.extend(["**现场浏览器实操动作**", f"预计 {p.operation} 秒，边讲边操作。{p.cue}"])
+        else:
+            rows.append(f"**投屏提示**　{p.cue}")
+        if p.facts:
+            rows.append("**备查**　"+p.facts.replace("\n", "  \n"))
+    rows.append("## 常见答辩 Q&A")
+    for i, (q, a) in enumerate(questions(d), 1):
+        rows.extend([f"### {i}. {q}", a])
+    return "\n\n".join(rows)+"\n"
+
+
+
+def rgb(value):
+    return RGBColor.from_string(value.lstrip("#"))
+
+
+def plate(s, x, y, w, h, fill=WHITE, edge=LINE, radius=.14):
+    kind = MSO_SHAPE.ROUNDED_RECTANGLE if radius else MSO_SHAPE.RECTANGLE
+    r = s.shapes.add_shape(kind, Inches(x), Inches(y), Inches(w), Inches(h))
+    r.name = f"底板 {r.shape_id}"
+    if radius:
+        r.adjustments[0] = min(.5, radius/min(w, h))
+    r.fill.solid()
+    r.fill.fore_color.rgb = rgb(fill)
+    if edge:
+        r.line.color.rgb, r.line.width = rgb(edge), Pt(.8)
+    else:
+        r.line.fill.background()
+    r.shadow.inherit = False
+    return r
+
+
+def style(run, size, color, bold):
+    run.font.name = FACE
+    run.font.size = Pt(size)
+    run.font.bold = bold
+    run.font.color.rgb = rgb(color)
+    pr = run._r.get_or_add_rPr()
+    pr.set("lang", "zh-CN")
+    for tag in ("a:ea", "a:cs"):
+        el = OxmlElement(tag)
+        el.set("typeface", FACE)
+        pr.append(el)
+
+
+def typeset(frame, value, size, color, bold, align, lead=1.42, title=False):
+    frame.clear()
+    frame.word_wrap = False
+    frame.auto_size = MSO_AUTO_SIZE.NONE
+    frame.vertical_anchor = MSO_ANCHOR.MIDDLE
+    frame.margin_top = frame.margin_bottom = Pt(0)
+    frame.margin_left = frame.margin_right = Pt(0)
+    for i, line in enumerate(value.split("\n")):
+        p = frame.add_paragraph() if i else frame.paragraphs[0]
+        p.alignment = {"l": PP_ALIGN.LEFT, "c": PP_ALIGN.CENTER, "r": PP_ALIGN.RIGHT}[align]
+        p.space_before = p.space_after = Pt(0)
+        p.line_spacing = Pt(round(size*lead, 2))
+        pp = p._p.get_or_add_pPr()
+        pp.set("eaLnBrk", "0")
+        pp.set("latinLnBrk", "0")
+        pieces = [(line, size, color)]
+        if title and line.startswith("现场演示") and "：" in line:
+            prefix, main = line.split("：", 1)
+            main, suffix = main.rsplit("（", 1)
+            pieces = [(prefix+"：", 19, BLUE), (main, size, INK), ("（"+suffix, 16, TEAL)]
+        for text, pts, col in pieces:
+            run = p.add_run()
+            run.text = text
+            style(run, pts, col, bold)
+
+
+def txt(s, x, y, w, h, value, size=14, color=TEXT, bold=False, align="l", *, name="", lead=1.42):
+    obj = s.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
+    obj.name = name or "文字 "+value.splitlines()[0][:34]
+    typeset(obj.text_frame, value, size, color, bold, align, lead, name == "标题")
+    return obj
+
+
+def table(s, x, y, widths, heights, rows, size=14):
+    """原生可编辑表格。表头、单元格跟随字体测量和正文扫描。"""
+    w, h = sum(widths), sum(heights)
+    obj = s.shapes.add_table(len(rows), len(widths), Inches(x), Inches(y), Inches(w), Inches(h))
+    tbl = obj.table
+    tbl.first_row = tbl.horz_banding = False
+    for j, width in enumerate(widths):
+        tbl.columns[j].width = Inches(width)
+    for i, row in enumerate(rows):
+        tbl.rows[i].height = Inches(heights[i])
+        for j, val in enumerate(row):
+            cell = tbl.cell(i, j)
+            cell.fill.solid()
+            cell.fill.fore_color.rgb = rgb("#EAF1FC" if not i else WHITE if i % 2 else "#F7F9FD")
+            fg = BLUE if i and not j else INK if not i else TEXT
+            typeset(cell.text_frame, val, size if i else size-.5, fg, not i or not j, "l")
+            cell.margin_top = cell.margin_bottom = Pt(1.5)
+            cell.margin_left, cell.margin_right = Pt(8), Pt(5)
+            cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+            props = cell._tc.get_or_add_tcPr()
+            for side in ("L", "R", "T", "B"):
+                edge = OxmlElement("a:ln"+side)
+                edge.set("w", "0")
+                edge.append(OxmlElement("a:noFill"))
+                props.insert(0, edge)
+    return obj
+
+
+def picture(s, key, x, y, w):
+    iw, ih = image_size(key)
+    h = w*ih/iw
+    obj = s.shapes.add_picture(str(source(key)), Inches(x), Inches(y), Inches(w), Inches(h))
+    obj.name = source(key).name
+    return h
+
+
+def framed(s, key, x, y, w, pad=.052):
+    iw, ih = image_size(key)
+    h = w*ih/iw
+    dark = isinstance(key, int) and (key <= 6 or key == 12)
+    plate(s, x, y, w+2*pad, h+2*pad, DARK if dark else WHITE,
+          EDGE if dark else LINE, .105 if dark else .12)
+    picture(s, key, x+pad, y+pad, w)
+    return h+2*pad
+
+
+def add_slide(pres, no, page):
+    s = pres.slides.add_slide(pres.slide_layouts[6])
+    bg = s.background.fill
+    bg.solid()
+    bg.fore_color.rgb = rgb(BLACK if no in (1, 14) else PAPER)
+    if no > 1:
+        pts = (24 if no == 12 else 25) if no in DEMO else 27
+        txt(s, M, .12, CW-1.05, .68, page.title, pts, WHITE if no == 14 else INK, True, name="标题")
+        txt(s, W-M-.96, .255, .96, .395, f"{no:02d} / 14", 13, SKY if no == 14 else GRAY, True, "r")
+    return s
+
+
+def cover(s):
+    txt(s, .51, .56, 5.26, .40, "软件工程课程项目汇报", 15, CYAN, True)
+    txt(s, .47, 1.43, 5.44, .91, PRODUCT, 40, WHITE, True, name="标题")
+    txt(s, .51, 2.48, 5.27, 1.03, "基于 LLM 与代码知识图谱的\n软件变更影响与 Git 审阅平台", 21, SILVER, True, lead=1.53)
+    for i, caption in enumerate(("Python + Kotlin 双语言", "L1-L3 分层与 ER 图谱",
+                                 "双版 CFG 流程图对比", "五账号分级权限审阅")):
+        x, y = .50+(i%2)*2.63, 4.17+.67*(i//2)
+        plate(s, x, y, 2.50, .50, DARK, EDGE, .25)
+        txt(s, x+.04, y+.025, 2.42, .45, caption, 13.2, SKY if not i%2 else CYAN, True, "c")
+    framed(s, 1, 5.96, 1.26, 6.78, .085)
+    plate(s, .5, 6.24, W-1, .014, EDGE, None, 0)
+    txt(s, .52, 6.49, 5.28, .44, "Vue 3  +  FastAPI  +  SQLite  +  Docker", 15.2, WHITE, True)
+    txt(s, 6.03, 6.49, 6.76, .44, "LimingjieDesktop  /  LimingjieNN  /  TinyDB 案例 B", 14.4, SILVER, False, "r")
+
+
+def motivation(s, d):
+    txt(s, M, 1.035, 5.36, .48, "我平时维护的两个仓库", 19, INK, True)
+    txt(s, 6.04, 1.035, 6.82, .48, "四项课程验收结果", 19, INK, True)
+    for j, (r, lang, scale, body) in enumerate((
+        (d.desktop, "Kotlin", d.dw, "从界面追到数据库，要跨过几个模块。\n目录里看不到表之间的外键关系。"),
+        (d.nn, "Python", d.nw, "改完一个函数，还要反查调用方，\n整理测试记录，供同学复查这次改动。"))):
+        y = 1.73+j*2.77
+        plate(s, M, y, 5.40, 2.56)
+        txt(s, .67, y+.18, 4.85, .5, r["repo_name"], 21, INK, True)
+        txt(s, .67, y+.79, 4.85, .43, f"{scale} 万行 {lang} 代码   ·   {r['files']} 个生产文件", 16.2, TEAL if j else BLUE, True)
+        txt(s, .67, y+1.48, 4.9, .78, body, 15.5, TEXT, lead=1.57)
+    plate(s, 6.035, 1.73, 6.89, 5.33)
+    table(s, 6.15, 1.86, [1.87, 4.79], [.60, 1.12, 1.12, 1.12, 1.1], [
+        ("课程目标", "交付与实测结果"),
+        ("完整 Web 系统", "Vue 3、FastAPI 与 SQLite\n通过 Docker Compose 一键部署"),
+        ("十大核心功能", "F1–F10 全部落地，从接入仓库\n到保存审阅结论和历史任务"),
+        ("五账号分权", "管理员分配仓库权限，开发者提交改动，\n审核者独立签署"),
+        ("行覆盖率", f"后端 {d.bl:.2f}%，前端 {d.fl:.2f}%\n两端均超过 {d.limit:g}% 课程门禁")], 14)
+
+
+def cards(s, x, y, w, bottom, content, heading=16, size=13.3, gap=.135):
+    height = (bottom-y-2*gap)/3
+    for i, (head, body) in enumerate(content):
+        top = y+i*(height+gap)
+        plate(s, x, top, w, height)
+        txt(s, x+.20, top+.105, w-.40, .44, head, heading, BLUE if i != 1 else TEAL, True)
+        txt(s, x+.20, top+.565, w-.38, height-.65, body, size, TEXT, lead=1.46)
+
+
+def architecture(s):
+    framed(s, ARCH, M, 1.035, 7.84, .102)
+    cards(s, 8.636, 1.035, W-M-8.636, 7.039, [
+        ("Dagre + SVG 绘制交互图谱",
+         "后端确定节点和边的含义，前端负责布局。\nSVG 节点可以直接复用 DOM 样式，\n也能响应键盘操作。"),
+        ("Git 对象直读，工作区保持原样",
+         "Git CLI 按固定 SHA 读取快照，\n比较分支时取 merge-base。\n同一仓库的写操作用 RLock 串行执行。"),
+        ("静态结果和模型解释分开保存",
+         "拓扑与影响报告分别存入数据库。\n需要时再调用模型，离线也能查看\n完整的静态报告、签署和导出。")], heading=15.7, size=13.45)
+
+
+def mechanisms(s, d):
+    rows = [
+        ("分版本追踪调用方", "先在同一版本内搜索",
+         "base 和 head 各建一张调用图，\n从变更函数做反向 BFS，\n按最短路径合并两版结果。",
+         "按作用域排除同名调用",
+         "_owned_nodes 跳过内部函数，\n排除 dict.update 误报。调用方\n也有修改时保留 alsoChanged。",
+         d.chain, "调用方也有改动，仍保留这条路径"),
+        ("两版控制流图对齐", "从语法树生成 CFG",
+         "Python 用 AST，Kotlin 使用\nTree-sitter。两版分别保留\n判断条件、跳转目标和源码行。",
+         "先匹配节点，再核对条件边",
+         "把对应节点放在一起比较。\n旧图标出修改和删除的位置，\n点击节点可查看原来的代码。",
+         "前后对照  /  旧图标红  /  原始旧图", "切换视图时沿用同一对提交"),
+        ("源码校验与容错", "用提交、路径和行号定位",
+         "每个源码锚点都绑定提交 SHA。\n平台核对模型引用的文件和行号，\n让审阅者能跳回当时的代码。",
+         "静态报告先保存，签署后冻结",
+         "模型异常或未配置时，工作台\n展示完整的静态报告。签署后\n再次分析会生成一条关联任务。",
+         "HTTP 409", "已签署的报告拒绝原地重新解读"),
+    ]
+    width = (CW-.36)/3
+    for j, (title, a, b, c, e, sample, label) in enumerate(rows):
+        x = M+j*(width+.18)
+        color = TEAL if j == 1 else BLUE
+        plate(s, x, 1.04, width, 6.04)
+        left, usable = x+.218, width-.436
+        txt(s, left, 1.28, .53, .5, f"0{j+1}", 18.7, color, True)
+        txt(s, left+.59, 1.28, usable-.59, .5, title, 18.8, INK, True)
+        for top, head, body in ((2.07, a, b), (3.96, c, e)):
+            txt(s, left, top, usable, .38, head, 14.4, color, True)
+            txt(s, left, top+.48, usable, 1.08, body, 13.7, TEXT, lead=1.54)
+        plate(s, x+.135, 5.85, width-.27, 1.05, "#EAF7F6" if j == 1 else "#EFF5FF", None, .105)
+        txt(s, left, 5.964, usable, .375, sample, 13.7 if j != 1 else 12.95, color, True, "c")
+        txt(s, left, 6.403, usable, .321, label, 12.3, TEXT, False, "c")
+
+
+ROLES = [
+    ("Admin", "管理员", "全部仓库", "管理账号、仓库权限和 AI 模型配置"),
+    ("Student1", "开发者", "维护两个仓库", "接入仓库、创建分析，交给审核者签署"),
+    ("Student2", "开发者", "仅 LimingjieNN", "演示仓库可见范围"),
+    ("Teacher1", "审核者", "审阅两个仓库", "核对改动、记录测试结果并签署"),
+    ("Teacher2", "只读审核者", "仅 LimingjieDesktop", "查看架构与源码，演示只读权限"),
+]
+
+
+def overview(s):
+    flow = [("拉取双仓", "F1–F3"), ("结构与表关系", "F4 / F7"), ("源码与问答", "F4 / F8"),
+            ("权限与隔离", "F1 / F2"), ("变更与流程对比", "F5–F7"), ("覆盖率与审阅导出", "F8–F10")]
+    gap = .24
+    w = (CW-gap*5)/6
+    for i, (label, ids) in enumerate(flow):
+        x = M+i*(w+gap)
+        plate(s, x, 1.115, w, 1.38, WHITE, LINE)
+        txt(s, x+.025, 1.335, w-.05, .39, label, 14.0, INK, True, "c")
+        txt(s, x+.04, 1.89, w-.08, .355, ids, 13.7, BLUE if i < 4 else TEAL, True, "c")
+        if i < len(flow)-1:
+            txt(s, x+w+.005, 1.627, gap-.01, .35, "→", 13.1, BLUE, True, "c")
+    txt(s, M, 2.875, 4.5, .5, "现场演示账号", 19, INK, True)
+    txt(s, 5.05, 2.897, 7.87, .444, "仓库范围按两个自维护项目列出，TinyDB 案例单独授权", 13.1, GRAY, False, "r")
+    plate(s, M, 3.55, CW, 3.55)
+    table(s, M+.10, 3.65, [1.69, 1.67, 1.46, 2.91, CW-7.93], [.51]+[.568]*5, [
+        ("账号", "角色身份", "演示密码", "可见仓库范围", "现场演示职责"),
+        *((user, role, PASSWORD, scope, use) for user, role, scope, use in ROLES)], 13.55)
+
+
+
+def action(s, p):
+    plate(s, M, 6.295, CW, .935, "#102A4E", None, .12)
+    txt(s, M+.09, 6.527, 1.53, .46, "现场操作路径", 15, CYAN, True, "c", name="操作标签")
+    plate(s, M+1.703, 6.46, .015, .608, "#425F83", None, 0)
+    txt(s, M+1.892, 6.383, CW-2.03, .749, p.path, 12.85, WHITE, False,
+        name="操作步骤", lead=1.56)
+
+
+def pair(s, no, columns, fractions=None):
+    w = (CW-.18)/2
+    for i, key in enumerate(IMAGES[no]):
+        framed(s, key, M+i*(w+.18), .975, w-.105, .0525)
+    y = 5.033
+    plate(s, M, y, CW, 1.092)
+    x = M
+    for i, (head, body) in enumerate(columns):
+        width = CW*(fractions[i] if fractions else 1/len(columns))
+        if i:
+            plate(s, x-.005, y+.184, .01, .724, LINE, None, 0)
+        txt(s, x+.08, y+.102, width-.16, .406, head, 14.6, BLUE if i % 2 == 0 else TEAL, True, "c")
+        txt(s, x+.06, y+.57, width-.12, .365, body, 12.35, TEXT, False, "c")
+        x += width
+
+
+def demos(s, no, page, d):
+    a, n = d.desktop, d.nn
+    x, y, w, bot = 8.598, .976, W-M-8.598, 6.103
+    if no in (8, 9, 10):
+        framed(s, IMAGES[no][0], M, y, 7.90, .075)
+    if no == 6:
+        pair(s, no, [
+            ("纯黑与浅色双主题", "首页左侧预览影响链，右侧登录"),
+            ("用 GitHub 链接接入双仓", "粘贴链接并确认，平台自动克隆"),
+            ("侧边栏切换仓库", "同步远端分支时保留本地工作区"),
+        ])
+    elif no == 7:
+        pair(s, no, [
+            (f"{a['files']} 个生产文件", f"另有 {a['test_files']} 个测试文件"),
+            (f"{a['lines']:,} 行 Kotlin 代码", f"冷构建拓扑用时 {d.ds:.2f} 秒"),
+            (f"{a['l1_module_count']} 个 L1 模块 → {a['l2_subdomain_count']} 个 L2 子域", f"全仓共 {a['l3_node_count']} 个 L3 节点"),
+            (f"{d.tables} 张 Room 表", f"{d.keys} 条外键关系，沿线查看关联表"),
+        ], [.215, .248, .282, .255])
+    elif no == 8:
+        cards(s, x, y, w, bot, [
+            ("LimingjieNN 的 Python 拓扑",
+             f"{n['files']} 个生产文件，{n['lines']:,} 行代码。\n{d.deps} 对文件依赖，{d.ns:.2f} 秒生成拓扑。"),
+            (f"固定版本 {d.nsha}",
+             f"在 critic.py 第 {d.critic} 行选中类定义，\n行级批注保留文件路径和提交版本。"),
+            ("在源码旁连续追问",
+             "按提交区分会话上下文。点快捷提问，\n再从回答里的锚点跳回源码。")])
+    elif no == 9:
+        plate(s, x, y, w, bot-y)
+        txt(s, x+.20, 1.142, w-.40, .428, "按仓库分配三级权限", 17.2, INK, True)
+        txt(s, x+.20, 1.695, w-.40, .399, "可维护   /   可协作   /   仅浏览", 15.6, BLUE, True)
+        txt(s, x+.20, 2.276, w-.40, .397, "现场账号的仓库范围与职责", 13.6, GRAY, True)
+        for i, (user, desc) in enumerate((
+                ("Admin", "管理全局账号和 AI 模型配置"),
+                ("Student1", "维护双仓，不能自审"),
+                ("Student2", "仅能看到 LimingjieNN"),
+                ("Teacher1", "审阅双仓，无开发写入入口"),
+                ("Teacher2", "只读访问 LimingjieDesktop"))):
+            top = 2.793+i*.624
+            plate(s, x+.18, top, w-.36, .009, LINE, None, 0)
+            txt(s, x+.18, top+.11, 1.02, .39, user, 13.1, TEAL if i > 2 else BLUE, True)
+            txt(s, x+1.23, top+.11, w-1.32, .39, desc, 12.5, TEXT)
+    elif no == 10:
+        cards(s, x, y, w, bot, [
+            (f"TinyDB 公开案例 B · PR {d.pr}",
+             f"更新和删除时跳过缺失的文档 ID。\n{d.pair}"),
+            (d.chain,
+             f"直接调用方标有「自身也有改动」。\n{d.location}"),
+            ("作用域剪枝排除同名误报",
+             "Table.update_multiple 里调用的是\n字典的 dict.update。点节点可回看两版源码。")], size=13.05)
+    elif no == 11:
+        pair(s, no, [
+            ("Table.update", d.flow("update")),
+            (f"Table.upsert   {d.flow('upsert')}", f"Table.remove   {d.flow('remove')}"),
+            ("前后对照 / 旧图标红 / 原始旧图", "双图同步缩放，点节点跳到新旧代码行"),
+        ], [.242, .392, .366])
+    elif no == 12:
+        pair(s, no, [
+            (f"Cobertura XML 匹配版本 · {d.changed}",
+             f"覆盖 {d.hit}/{d.count} 个变更行，L{d.missing} 未覆盖。已有测试与建议分栏"),
+            ("AI 修改记录", "保留原始要求、来源与 raw_log"),
+            ("Teacher1 签署后冻结原报告", "一键脱敏导出 Markdown / JSON"),
+        ], [.394, .274, .332])
+    action(s, page)
+
+
+def quality(s, d):
+    framed(s, COV, M, 1.005, 6.25, .045)
+    x, w = 6.89, 3.50
+    plate(s, x, 1.005, w, 2.99)
+    txt(s, x+.16, 1.131, w-.32, .49, f"{d.passed} 项单元测试全部通过", 17.2, BLUE, True)
+    txt(s, x+.16, 1.735, w-.32, .355, f"前后端共 {d.files} 个测试文件", 13.4, GRAY)
+    txt(s, x+.16, 2.256, w-.32, .392, "Playwright 端到端验收", 14.35, INK, True)
+    txt(s, x+.16, 2.717, w-.32, .612, "独立端口和临时数据库，\n验证开发者提交与审核者签署。", 12.9)
+    txt(s, x+.16, 3.464, w-.32, .368, "GitHub Actions 自动检查门禁", 13, TEAL, True)
+    framed(s, PERF, M, 4.167, 9.90, .045)
+    # 手机截图完整放入深色机框，不以遮罩覆盖截图四角。
+    x, w = 10.548, W-M-10.548
+    plate(s, x, 1.005, w, 6.152)
+    plate(s, x+.068, 1.114, w-.136, 4.955, BLACK, EDGE, .218)
+    picture(s, 12, x+(w-2.116)/2, 1.296, 2.116)
+    txt(s, x+.04, 6.213, w-.08, .39, d.phone, 16.7, INK, True, "c")
+    txt(s, x+.032, 6.686, w-.064, .327, "移动端纵向拓扑", 12.9, TEAL, True, "c")
+
+
+def closing(s, d):
+    txt(s, M, 1.054, 7.19, .48, "项目成果", 18.2, SKY, True)
+    txt(s, 7.79, 1.054, 5.04, .48, "后续扩展方向", 18.2, CYAN, True)
+    items = [
+        ("Python 与 Kotlin 双语言图谱", "从架构和 ER 图追到调用链，逐个函数对比两版 CFG。", "支持 TypeScript / JavaScript 静态解析"),
+        ("F1–F10 十大功能与五账号分级权限", "双主题工作台保留 AI 修改记录，审核者签署后冻结原报告。", "对接 GitHub / GitLab 的远端 PR"),
+        (f"{d.passed} 项单测通过，Docker 一键部署",
+         f"后端行覆盖率 {d.bl:.2f}%，前端行覆盖率 {d.fl:.2f}%。", "并排对比多个版本的历史审阅报告"),
+    ]
+    for i, (head, body, extension) in enumerate(items):
+        y = 1.708+1.37*i
+        plate(s, M, y, 7.16, 1.217, DARK, EDGE)
+        txt(s, M+.22, y+.114, 6.72, .494, head, 17.2, WHITE, True)
+        txt(s, M+.22, y+.694, 6.72, .364, body, 13.55, SILVER)
+        plate(s, 7.785, y, W-M-7.785, 1.217, DARK, EDGE)
+        txt(s, 7.966, y+.367, .47, .48, f"0{i+1}", 16, CYAN, True)
+        txt(s, 8.534, y+.32, 4.31, .575, extension, 14.55, WHITE, True)
+    plate(s, M, 6.009, CW, .621, "#0F2034", None, .09)
+    txt(s, M+.187, 6.092, 4.69, .45, DEPLOY, 15.3, CYAN, True)
+    txt(s, 5.436, 6.092, 7.28, .45, REPO_URL+" · MIT License", 14.3, SILVER, False, "r")
+    txt(s, 6.17, 6.835, 6.76, .45, "感谢各位老师与同学 · 欢迎交流指导", 16.1, WHITE, True, "r")
+
+
+def build_ppt(d, plan):
+    doc = Presentation()
+    doc.slide_width, doc.slide_height = Inches(W), Inches(H)
+    doc._element.set("autoCompressPictures", "0")
+    meta = doc.core_properties
+    meta.title, meta.subject, meta.language = PRODUCT+" 项目汇报", SUBTITLE, "zh-CN"
+    meta.author, meta.comments = PRODUCT, ""
+    for i, p, span in schedule(plan):
+        s = add_slide(doc, i, p)
+        if i == 1:
+            cover(s)
+        elif i == 2:
+            motivation(s, d)
+        elif i == 3:
+            architecture(s)
+        elif i == 4:
+            mechanisms(s, d)
+        elif i == 5:
+            overview(s)
+        elif i in DEMO:
+            demos(s, i, p, d)
+        elif i == 13:
+            quality(s, d)
+        elif i == 14:
+            closing(s, d)
+        tf = s.notes_slide.notes_text_frame
+        tf.text = notes(p, span)
+        for paragraph in tf.paragraphs:
+            paragraph.space_after = paragraph.space_before = Pt(0)
+            paragraph.line_spacing = Pt(13.4)
+            for run in paragraph.runs:
+                style(run, 9.5, INK, False)
+    # 在内存中构建 ZIP，再统一包内时间戳，避免临时文件与多余副本。
+    raw = io.BytesIO()
+    doc.save(raw)
+    with ZipFile(raw) as src, ZipFile(PPT, "w", ZIP_DEFLATED) as dst:
+        for name in src.namelist():
+            info = ZipInfo(name, (2026, 12, 30, 0, 0, 0))
+            dst.writestr(info, src.read(name), compress_type=ZIP_DEFLATED)
+
+
+
+AI_TERMS = "赋能 闭环 全链路 范式 沉浸式 降维打击 护城河 重塑 痛点直击 以图谱之眼 一屏洞察 丝滑体验 矩阵式 三维度".split()
+DEFENSE_TERMS = "尚未完成 暂未实现 存在不足 已知局限 未纳入 不代表证明 存在缺口 无法穷尽 暂不支持 待补齐 局限 缺口".split()
+PLACEHOLDERS = "TODO TBD Lorem FIXME placeholder 单击此处 点击添加 待填写".split()
+# 不把正常的数字、井号、向右箭头或带圈页序号当作表情。
+EMOJI = re.compile(
+    r"[#*0-9]\ufe0f?\u20e3|[\U0001F000-\U0001FAFF\U000E0020-\U000E007F"
+    r"\u231a\u231b\u2328\u23cf\u23e9-\u23f3\u23f8-\u23fa\u24c2\u25aa\u25ab\u25b6\u25c0"
+    r"\u25fb-\u25fe\u2600-\u27bf\u2934\u2935\u2b05-\u2b07\u2b1b\u2b1c\u2b50\u2b55"
+    r"\u3030\u303d\u3297\u3299\ufe0f\u200d\u20e3\u203c\u2049\u2139\u2194-\u2199\u21a9\u21aa]")
+OPENINGS = re.compile(r"(?:^|[。！\n])\s*(?:你是否|您是否|大家是否|你有没有|有没有想过|试想|如何才能|如何让|为什么|改了一行代码影响哪|究竟|难道|到底)", re.M)
+PARALLEL = re.compile(r"(?<![\u4e00-\u9fff])(?:[\u4e00-\u9fff]{4}\s*[、，,·。]\s*){2,}[\u4e00-\u9fff]{4}(?![\u4e00-\u9fff])")
+
+
+def text_scan(value, skip_titles=False):
+    prose = re.sub(r"^### [1-6]\. [^\n]+$", "", value, flags=re.M) if skip_titles else value
+    return {
+        "ascii_question": prose.count("?"), "fullwidth_question": prose.count("？"),
+        "ai_terms": sum(value.count(word) for word in AI_TERMS),
+        "defensive_terms": sum(value.count(word) for word in DEFENSE_TERMS),
+        "emoji": len(EMOJI.findall(value)),
+        "placeholders": sum(value.casefold().count(term.casefold()) for term in PLACEHOLDERS),
+        "rhetorical_openings": len(OPENINGS.findall(prose)),
+        "four_character_slogans": len(PARALLEL.findall(value)),
+    }
+
+
+def layout_measure(frame, width, height, margins, note=False):
+    """尺寸以 pt 计。正文不自动折行，按每个 run 的实际字形宽度和行高测量。
+    备注允许按中英文分词换行。所有行保留至少 3% 横向余量及 1 pt 纵向余量。
+    """
+    left, right, top, bottom = [v/12700 for v in margins]
+    available_w = width/12700-left-right
+    available_h = height/12700-top-bottom
+    scale = 8
+    h = 0
+    max_width = 0
+    missing = set()
+    for p in frame.paragraphs:
+        line_width = ink = 0
+        line_count = 1
+        for run in p.runs:
+            r = run.font
+            require(r.name == FACE and r.size is not None, f"字体异常 {run.text}")
+            f = font(round(r.size.pt*scale), bool(r.bold))
+            missing.update(ch for ch in run.text if ord(ch) not in cmap(bool(r.bold)) and not ch.isspace())
+            ink = max(ink, sum(f.getmetrics())/scale)
+            pieces = re.findall(r"[A-Za-z0-9_]+|.", run.text) if note else [run.text]
+            for piece in pieces:
+                ax, ay, bx, by = f.getbbox(piece)
+                dx = max(f.getlength(piece), bx-min(0, ax))/scale
+                if note and line_width and (line_width+dx)*1.03+1 > available_w:
+                    max_width = max(max_width, line_width)
+                    line_count += 1
+                    line_width = 0
+                line_width += dx
+        max_width = max(max_width, line_width)
+        spacing = p.line_spacing
+        line_height = spacing.pt if hasattr(spacing, "pt") else ink*(spacing or 1)
+        h += max(line_height, ink)*line_count + ((p.space_before or 0)+(p.space_after or 0))/12700
+    return (max_width*1.03+1, available_w, h+1, available_h, "".join(sorted(missing)))
+
+
+def elements(collection):
+    for obj in collection:
+        if obj.shape_type == MSO_SHAPE_TYPE.GROUP:
+            yield from elements(obj.shapes)
+        else:
+            yield obj
+
+
+def shape_text(obj):
+    if obj.has_table:
+        return "\n".join(c.text for c in obj.table.iter_cells())
+    return obj.text if obj.has_text_frame else ""
+
+
+def verify_presentation(pptx_path=PPT, script_path=SCRIPT, build_warnings=()):
+    """只用落盘产物和重新读取的源数据验收，可单独调用。"""
+    d = Evidence()
+    plan = pages(d)
+    deck = Presentation(str(pptx_path))
+    md = script_path.read_text(encoding="utf-8")
+    errors = []
+
+    def check(ok, message):
+        if not ok:
+            errors.append(message)
+
+    check(len(deck.slides) == len(plan) == 14, "页数")
+    check((deck.slide_width, deck.slide_height) == (Inches(W), Inches(H)), "页面尺寸")
+    report = {
+        "slides": len(deck.slides), "inches": [round(deck.slide_width.inches, 3), round(deck.slide_height.inches, 3)],
+        "font": FACE, "inputs": {
+            "metrics_and_gate": {"passed": d.passed, "files": d.files, "threshold": d.limit,
+                                 "line_pct": [d.bl, d.fl], "branch_pct": [d.bb, d.fb], "margin_pp": d.gaps},
+            "repo_topology_ms": {r["short_sha_8"]: r["build_time_ms"] for r in (d.desktop, d.nn)},
+            "tinydb": {"pair": d.pair, "chain": d.chain, "anchor": d.location, "cfg": d.graphs,
+                       "core_ms": d.core, "total_ms": d.total, "test_hints": d.tests["total"]},
+            "screenshot_10": [d.scope, d.changed, f"L{d.missing}", d.scope_values],
+            "ci": {"clean_s": d.clean, "repeat_s": d.repeat, "reduction_percent": d.saved,
+                   "identical_zip_bytes": d.zip_size, "identical_dist_hashes": d.dist}},
+        "charts": {}, "warnings": list(build_warnings)}
+    labels = []
+    for c in charts(d):
+        path = source(c.name)
+        check(path.is_file(), "缺图 "+c.name)
+        if not path.is_file():
+            continue
+        with Image.open(path) as im:
+            resolution = im.info.get("dpi", ())
+            deviation = min(ImageStat.Stat(im.convert("RGB")).stddev)
+            equal = im.mode == c.image.mode and im.tobytes() == c.image.tobytes()
+            check(equal, f"{c.name} 像素与重绘结果不同")
+            check(im.size == CHART_SIZES[c.name] and len(resolution) == 2 and
+                  all(abs(v-DPI) < .01 for v in resolution) and deviation > 12, f"{c.name} 尺寸、DPI 或空白")
+            report["charts"][c.name] = {"px": im.size, "dpi": [round(v, 2) for v in resolution],
+                "min_stddev": round(deviation, 1), "labels": len(c.labels), "pixel_match": equal,
+                "overlaps": sum("相交" in s for s in c.errors), "out_of_bounds": sum("越界" in s for s in c.errors),
+                "missing_glyphs": sum("缺字" in s for s in c.errors)}
+        labels.extend(v for v, r in c.labels)
+        errors.extend(c.name+" "+err for err in c.errors)
+    check(not build_warnings, "生成出现告警")
+    check(len(report["charts"]) == 3, "图表数")
+    check(all(image_size(k) == ((780, 1688) if k == 12 else (2880, 1800)) for k in SHOTS_BY_ID),
+          "实机截图尺寸")
+    q_section = "## 常见答辩 Q&A"
+    main, _, qa_part = md.partition(q_section)
+    qs = re.findall(r"^### ([1-6])\. [^?？\n]+[?？]$", qa_part, flags=re.M)
+    answers = re.sub(r"^### [1-6]\. [^?？\n]+[?？]$", "", qa_part, flags=re.M)
+    check(md.count(q_section) == 1 and qs == list("123456") and len(re.findall(r"^### ", md, re.M)) == 6
+          and len(re.findall("[?？]", md)) == 6, "答辩六个标题")
+    sections = re.split(r"(?m)^## 第 (\d+) 页 · ([^\n]+)\n", main)
+    parts = {int(i): (title, body) for i, title, body in zip(sections[1::3], sections[2::3], sections[3::3])}
+    times = re.findall(r"(?m)^\| (\d+) \| (.+?) \| (\d\d:\d\d–\d\d:\d\d) \| (\d+) 秒 \|$", sections[0])
+    check(len(times) == len(parts) == 14 and md == manuscript(d, plan), "时间表、页标题或讲稿内容漂移")
+    spoken, from_notes, actions, paths, titles = [], [], [], [], []
+    slide_words, note_words = [], []
+    geom = dict(shapes=0, tables=0, table_cells=0, text_boxes=0, notes_checked=0,
+                out_of_bounds=0, invalid_overlaps=0, text_overflows=0, missing_glyphs=0)
+    pictures = []
+    image_names = set()
+    ratio_errors = []
+
+    def measure(obj, w, h, ref, note=False, cell=False):
+        tf = obj.text_frame
+        holder = obj if cell else tf
+        margins = (holder.margin_left, holder.margin_right, holder.margin_top, holder.margin_bottom)
+        need_w, actual_w, need_h, actual_h, missing = layout_measure(tf, w, h, margins, note)
+        if need_w > actual_w or need_h > actual_h:
+            geom["text_overflows"] += 1
+            errors.append(f"{ref} 需 {need_w:.1f}×{need_h:.1f} pt，可用 {actual_w:.1f}×{actual_h:.1f} pt")
+        if missing:
+            geom["missing_glyphs"] += len(missing)
+            errors.append(f"{ref} 缺字 {missing}")
+
+    for no, (s, page) in enumerate(zip(deck.slides, plan), 1):
+        objects = list(elements(s.shapes))
+        notes_objs = list(elements(s.notes_slide.shapes))
+        visible = "\n".join(shape_text(o) for o in objects)
+        slide_words.append(visible)
+        note_words.append("\n".join(shape_text(o) for o in notes_objs))
+        geom["shapes"] += len(objects)
+        boxes = []
+        pix = []
+        for obj in objects:
+            ref = f"{no} 页 {obj.name}"
+            rect = (obj.left, obj.top, obj.left+obj.width, obj.top+obj.height)
+            if min(obj.width, obj.height) <= 0 or not contains((0, 0, deck.slide_width, deck.slide_height), rect):
+                geom["out_of_bounds"] += 1
+                errors.append(ref+" 越界")
+            empty_plate = (obj.shape_type == MSO_SHAPE_TYPE.AUTO_SHAPE and not shape_text(obj).strip()
+                           and obj.auto_shape_type in (MSO_SHAPE.RECTANGLE, MSO_SHAPE.ROUNDED_RECTANGLE))
+            boxes.append((obj.name, rect, empty_plate))
+            if obj.has_table:
+                geom["tables"] += 1
+                tbl = obj.table
+                for i, row in enumerate(tbl.rows):
+                    for j, cell in enumerate(row.cells):
+                        geom["table_cells"] += 1
+                        measure(cell, tbl.columns[j].width, row.height, ref+f" {i+1}/{j+1}", cell=True)
+            elif obj.has_text_frame and obj.text:
+                geom["text_boxes"] += 1
+                measure(obj, obj.width, obj.height, ref)
             if obj.shape_type == MSO_SHAPE_TYPE.PICTURE:
-                pics.append(obj.name)
-                seen.append(obj.name)
-                with Image.open(io.BytesIO(obj.image.blob)) as im:
-                    iw, ih = im.size
-                ratio_error = abs((obj.width/obj.height)/(iw/ih)-1)
-                max_ratio = max(max_ratio, ratio_error)
-                check(ratio_error < .005, name+f" 宽高比误差 {ratio_error:.4%}")
-                check(not any((obj.crop_top, obj.crop_bottom, obj.crop_left, obj.crop_right)),
-                      name+" 发生裁切")
-                src = next((path for path in expected.get(n, []) if path.name == obj.name), None)
-                check(src and src.is_file() and src.read_bytes() == obj.image.blob, name+" 与原图不符")
-            elif obj.has_text_frame and obj.text.strip():
-                texts.append(obj.text)
-                check(not marker.search(obj.text), name+" 含占位文字")
-                try:
-                    points, lines = measure_frame(obj)
-                    check(points <= obj.height.pt+.05,
-                          f"{name} 预计折成 {lines} 行，需 {points:.1f} pt，实际 {obj.height.pt:.1f} pt")
-                except (ValueError, AttributeError) as exc:
-                    errors.append(f"{name} 字体或行宽无效 {exc}")
-            elif obj.shape_type == MSO_SHAPE_TYPE.AUTO_SHAPE and obj.name.startswith(("底板 ", "分隔线 ")):
-                if obj.name.startswith("底板 "):
-                    plates.add(obj.shape_id)
-            else:
-                errors.append(name+" 空文本框或未识别的占位符")
-        num_text += len(texts)
-        check(pics == [f.name for f in expected.get(n, [])], prefix+" 图片编排与原始清单不一致")
-        for a, b in combinations(shapes, 2):
-            comparisons += 1
-            if not overlaps(a, b):
-                continue
-            # 仅允许位于下方的空底板完整包含前景。文字标签也按有内容的形状处理。
-            if a.shape_id in plates and contains(a, b):
-                continue
-            errors.append(prefix+f"形状重叠 {a.name} / {b.name}")
-        pages.append(dict(page=n, text=len(texts), images=len(pics), seconds=notes_durations[-1],
-                          errors=len(errors)-before))
-    check(len(seen) == 13 and len(set(seen)) == 13, "须完整嵌入 10 张实机截图和 3 张图表")
-    doc = SCRIPT.read_text(encoding="utf-8")
-    durations = list(map(int, re.findall(r"\*\*建议时长\*\*\s*(\d+) 秒", doc)))
-    passages = re.findall(r"\*\*完整口播文稿\*\*\s+(.+?)\n\n\*\*过渡衔接句\*\*\s+([^\n]+)", doc, re.S)
-    characters = len(re.sub(r"\s+", "", "".join(a+b for a, b in passages)))
-    check(durations == notes_durations and sum(durations) == 540, "时间表与备注不一致或总计不是 540 秒")
-    check(len(passages) == 14 and 2700 <= characters <= 3200 and not marker.search(doc), "讲稿篇幅或内容异常")
-    report = dict(result="FAIL" if errors else "PASS", slide_count=len(deck.slides),
-                  inches=[round(width.inches, 3), round(height.inches, 3)], font=FONT_NAME, glyph_warnings=len(GLYPH_WARNINGS),
-                  images=len(seen), max_ratio_error_percent=round(max_ratio*100, 7),
-                  text_frames=num_text, shapes=num_shapes, pairs_checked=comparisons, charts=charts,
-                  spoken_characters=characters, seconds=sum(durations), slides=pages, errors=errors)
-    print(json.dumps(report, ensure_ascii=False, indent=2))
-    require(not errors, f"质量检查发现 {len(errors)} 个问题，详见上方报告")
+                pix.append(obj)
+        for (na, a, base), (nb, b, _) in combinations(boxes, 2):
+            # 只豁免较低层的空底板对前景的完整包含，前景相互遮挡始终报错。
+            if intersects(a, b) and not (base and contains(a, b)):
+                geom["invalid_overlaps"] += 1
+                errors.append(f"{no} 页重叠 {na} / {nb}")
+        wanted = IMAGES.get(no, [])
+        check(len(pix) == len(wanted), f"{no} 页配图数量")
+        for obj, key in zip(pix, wanted):
+            path = source(key)
+            iw, ih = image_size(key)
+            err = abs(obj.width*ih/(obj.height*iw)-1)*100
+            ratio_errors.append(err)
+            no_crop = not any((obj.crop_left, obj.crop_right, obj.crop_top, obj.crop_bottom))
+            identical = obj.image.blob == path.read_bytes()
+            check(no_crop and identical and err < .5 and obj.name == path.name, f"{no} 页配图 {path.name}")
+            image_names.add(path.name)
+            pictures.append((no, path.name, identical, no_crop))
+
+        for obj in notes_objs:
+            if obj.has_text_frame and obj.text:
+                geom["notes_checked"] += 1
+                measure(obj, obj.width, obj.height, f"{no} 页备注", note=True)
+        title = [obj.text for obj in objects if obj.name == "标题"]
+        titles.extend(title)
+        heading, body = parts.get(no, ("", ""))
+        check(title == [heading] == [page.title], f"第 {no} 页标题")
+        note = s.notes_slide.notes_text_frame.text
+        seconds = re.search(r"建议 (\d+) 秒  ·  (\d\d:\d\d–\d\d:\d\d)", note)
+        match = re.search(r"\*\*(\d\d:\d\d–\d\d:\d\d) · (\d+) 秒\*\*", body)
+        if seconds and match and no <= len(times):
+            span = seconds[2]
+            from_notes.append(int(seconds[1]))
+            spoken.append(int(match[2]))
+            check(times[no-1] == (str(no), heading, span, seconds[1]) and span == match[1] and
+                  span == clock(sum(spoken[:-1]))+"–"+clock(sum(spoken)) and page.seconds == spoken[-1] and
+                  note == notes(page, span) and page.speech in body and page.cue in body, f"{no} 页备注、正文或用时")
+        else:
+            errors.append(f"{no} 页缺少时长")
+        if "**现场浏览器实操动作**" in body:
+            actions.append(no)
+            check(body.count("**现场浏览器实操动作**") == 1 and f"预计 {page.operation} 秒" in body
+                  and 0 < page.operation <= page.seconds and "鼠标" in page.cue and "指向" in page.cue
+                  and "点" in page.cue and "现场浏览器实操动作" in note, f"{no} 页实操内容")
+        if "现场操作路径" in visible:
+            paths.append(no)
+            path = [o for o in objects if o.name == "操作步骤"]
+            check(len(path) == 1 and path[0].text == page.path and path[0].top >= Inches(6.29)
+                  and "→" in page.path and "指向" in page.path and
+                  any(r[0] in page.path and r[0] in page.cue for r in ROLES), f"第 {no} 页操作条")
+        if no == 5:
+            check(visible.count(PASSWORD) == 5 and all(r[0] in visible for r in ROLES) and
+                  all(group in visible for group in ("F1–F3", "F4 / F7", "F4 / F8", "F1 / F2",
+                                                     "F5–F7", "F8–F10")), "功能和演示账号")
+        if no in (1, 14):
+            check(str(s.background.fill.fore_color.rgb) == BLACK[1:], f"{no} 页深色底")
+        else:
+            check(str(s.background.fill.fore_color.rgb) == PAPER[1:], f"{no} 页纸底")
+        if no != 14:
+            check("后续扩展方向" not in visible+note, "扩展方向位置")
+    check(len(pictures) == 16 and len(image_names) == 15 and len(image_names-set(CHART_SIZES)) == 12,
+          "配图去重或嵌入次数")
+    check(sum(spoken) == sum(from_notes) == 540 and spoken == from_notes and len(spoken) == 14,
+          "总时长或备注时长")
+    check(paths == actions == list(DEMO) and len(qs) == 6 and md.count("**现场浏览器实操动作**") == 7,
+          "实操页或答辩数")
+    check(geom["notes_checked"] == 14 and geom["tables"] == 2, "备注或表格数量")
+    raw = "\n".join(slide_words+note_words+labels)
+    scores = {"pptx_including_notes_and_charts": text_scan(raw), "manuscript_except_question_marks_in_headings": text_scan(md, True),
+              "body_question_marks": len(re.findall("[?？]", main)),
+              "answer_question_marks": len(re.findall("[?？]", answers)),
+              "notes_question_marks": len(re.findall("[?？]", "\n".join(note_words)))}
+    check(not any(sum(z.values()) if isinstance(z, dict) else z for z in scores.values()), "风格扫描出现命中")
+    for word in AI_TERMS+DEFENSE_TERMS+PLACEHOLDERS:
+        check(word.casefold() not in (raw+"\n"+md).casefold(), f"禁词 {word}")
+    check(not re.search(r"56\.0%|28\.2%", raw+md), "旧版局部覆盖率")
+    report.update(style=scores, geometry=geom, titles=titles, timings={
+        "script_s": spoken, "notes_s": from_notes, "total_s": sum(spoken),
+        "action_blocks": actions, "operation_bars": paths, "questions": len(qs)},
+        pictures={"count": len(pictures), "unique": len(image_names), "unique_screenshots": len(image_names-set(CHART_SIZES)),
+                  "unique_charts": len(image_names & set(CHART_SIZES)), "identical": sum(v[2] for v in pictures),
+                  "uncropped": sum(v[3] for v in pictures), "max_aspect_error_pct": round(max(ratio_errors, default=0), 7),
+                  "by_page": {k: [name for i, name, _, _ in pictures if i == k] for k in IMAGES}},
+        bytes={p.name: p.stat().st_size for p in [Path(__file__), pptx_path, script_path,
+                                                *(source(key) for key in CHART_SIZES)] if p.is_file()},
+        errors=errors, error_count=len(errors), status="FAIL" if errors else "PASS")
+    print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
+    require(not errors, f"验收失败，共 {len(errors)} 项。详见 JSON。")
     return report
 
 
 def main():
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
-    data = Evidence()
-    talk = speeches(data)
-    make_charts(data)
-    build_ppt(data, talk)
-    write_script(talk, data)
-    verify_presentation(PPT)
+    with warnings.catch_warnings(record=True) as captured:
+        warnings.simplefilter("always")
+        d = Evidence()
+        plan = pages(d)
+        make_charts(d)
+        build_ppt(d, plan)
+        SCRIPT.write_text(manuscript(d, plan), encoding="utf-8")
+    verify_presentation(build_warnings=[str(w.message) for w in captured])
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     main()
+
