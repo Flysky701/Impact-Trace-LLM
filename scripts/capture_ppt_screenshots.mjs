@@ -1,4 +1,5 @@
 // Run from the worktree with node scripts/capture_ppt_screenshots.mjs.
+// Add --only-landing to refresh just the guest page without preparing any repositories.
 // Uses frontend/dist and the Python test environment from backend/requirements.lock.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
@@ -16,6 +17,7 @@ const local = join(repoRoot, 'data/local')
 const clones = join(local, 'clones')
 const tinydb = resolve(process.env.TINYDB_REPO || join(local, 'tinydb'))
 const output = resolve(process.env.PPT_SCREENSHOT_DIR || join(repoRoot, 'reports/generated/ppt-assets/screenshots-v2'))
+const onlyLanding = process.argv.includes('--only-landing') || process.env.PPT_ONLY_LANDING === '1'
 const baseRef = '8a2dc204'
 const headRef = '76d21d26'
 const roles = { Admin: 'admin', Student1: 'developer', Student2: 'developer', Teacher1: 'reviewer', Teacher2: 'reviewer' }
@@ -219,7 +221,7 @@ server.run(sockets=[sock])
     cwd: repoRoot, windowsHide: true, stdio: 'inherit',
     env: {
       ...process.env, IMPACT_DATABASE_URL: `sqlite:///${join(root, 'screens.db').replaceAll('\\', '/')}`,
-      IMPACT_REPOSITORY_ROOTS: [...new Set([clones, local, dirname(tinydb), root])].join(delimiter),
+      IMPACT_REPOSITORY_ROOTS: onlyLanding ? root : [...new Set([clones, local, dirname(tinydb), root])].join(delimiter),
       GIT_OPTIONAL_LOCKS: '0', PYTHONUTF8: '1',
       IMPACT_MODE: 'local', IMPACT_LLM_API_KEY: '', IMPACT_PUBLIC_URL: '', IMPACT_SECURE_COOKIES: '0',
     },
@@ -310,12 +312,41 @@ async function checkCanvas(svg) {
   assert.deepEqual(clipped, [], '画布中存在被裁切的节点')
 }
 
+async function exploreLanding(page) {
+  const toggle = page.locator('.auth-topbar .theme-toggle')
+  const canvas = page.locator('.impact-landing[data-theme="dark"] canvas')
+  const card = page.locator('.login-glass')
+  await expect(page.locator('.landing-switcher')).toHaveCount(0)
+  await expect(page.locator('.graph-hint')).toHaveCount(0)
+  await expect(page.locator('.auth-topbar button')).toHaveCount(1)
+  await visible(toggle, canvas, card)
+  for (const element of [toggle, canvas, card]) await expect(element).toBeVisible()
+  assert.deepEqual(await page.evaluate(() => [innerWidth, innerHeight, document.documentElement.scrollWidth]),
+    [1440, 900, 1440], '首页视口尺寸错误或横向溢出')
+  const field = await canvas.boundingBox()
+  const box = await card.boundingBox()
+  assert(Math.abs(box.x + box.width / 2 - 720) < 1 &&
+    Math.abs(box.y + box.height / 2 - field.y - field.height / 2) < 1, '登录卡未在星图中居中')
+
+  // Keep both targets on the canvas, clear of the card and the node labels.
+  const right = [1167, Math.round(field.y + field.height * 0.59)]
+  const left = [255, Math.round(field.y + field.height * 0.45)]
+  for (const point of [right, left]) {
+    assert(await canvas.evaluate((el, [x, y]) => document.elementFromPoint(x, y) === el, point))
+  }
+  await page.mouse.move(...right)
+  await delay(280)
+  await page.mouse.click(...left)
+  await page.mouse.move(...right)
+  await delay(270)
+}
+
 async function capture(browser, baseURL, data) {
   const page = await browser.newPage({
     baseURL, viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, locale: 'zh-CN',
+    reducedMotion: 'no-preference',
     storageState: { cookies: [], origins: [{ origin: baseURL, localStorage: [
       { name: 'impacttrace-theme', value: 'dark' },
-      { name: 'impacttrace-landing-style', value: 'v1' },
       { name: 'impacttrace-sidebar-collapsed', value: 'false' },
     ] }] },
   })
@@ -343,16 +374,16 @@ async function capture(browser, baseURL, data) {
   }
   const button = name => page.getByRole('button', { name, exact: true })
   const files = []
-  async function shot(name, theme = 'dark', focus) {
+  async function shot(name, theme = 'dark', { focus, interact } = {}) {
     if (focus) await focus.hover()
-    else await page.mouse.move(1, 1)
+    else if (!interact) await page.mouse.move(1, 1)
     await settled()
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
     await expect(page.locator('[role="status"]').filter({ hasText: /正在|加载中/ })).toHaveCount(0)
     await expect(page.locator('[role="alert"], .spinner, [aria-busy="true"], .qa-thinking')).toHaveCount(0)
-    const path = join(output, name)
-    await page.screenshot({ path, animations: 'disabled', caret: 'hide', scale: 'device' })
-    const png = readFileSync(path)
+    // Finish all waits before the click so the screenshot catches the third hop.
+    if (interact) await interact(page)
+    const png = await page.screenshot({ animations: interact ? 'allow' : 'disabled', caret: 'hide', scale: 'device' })
     assert.equal(png.toString('hex', 0, 8), '89504e470d0a1a0a')
     assert.equal(png.toString('ascii', 12, 16), 'IHDR')
     const dimensions = [png.readUInt32BE(16), png.readUInt32BE(20)]
@@ -360,8 +391,16 @@ async function capture(browser, baseURL, data) {
     assert.deepEqual(dimensions, mobile ? [780, 1688] : [2880, 1800])
     assert(png.length > (mobile ? 30_000 : 80_000), `${name} 内容过少`)
     assert.deepEqual(errors, [])
+    writeFileSync(join(output, name), png)
     files.push(name)
-    console.log(`${name}  ${dimensions.join(' × ')}  ${Math.round(png.length / 1024)} KiB`)
+    console.log(`${name}  ${dimensions.join(' × ')}  ${png.length} bytes`)
+  }
+
+  async function finish() {
+    assert.equal(files.length, onlyLanding ? 1 : 12)
+    await page.close()
+    assert.deepEqual(errors, [])
+    console.log(`已保存 ${files.length} 张实机截图到 ${output}，pageerror 和 console error 均为 0`)
   }
 
   async function login(username) {
@@ -379,18 +418,19 @@ async function capture(browser, baseURL, data) {
   await login('Admin')
   await page.goto('/')
   await expect(page.locator('.user-name')).toHaveText('Admin')
-  const users = await api(page, 'GET', '/users/assignable')
-  assert.deepEqual(Object.fromEntries(users.map(u => [u.username, u.role])), roles)
+  const users = onlyLanding ? [] : await api(page, 'GET', '/users/assignable')
   const register = (name, path, reviewer) => registerProject(page, name, path, users, reviewer)
-  await register('LimingjieNN', join(clones, 'LimingjieNN'))
-  const desktop = await register('LimingjieDesktop', join(clones, 'LimingjieDesktop'))
+  let desktop
+  if (!onlyLanding) {
+    assert.deepEqual(Object.fromEntries(users.map(u => [u.username, u.role])), roles)
+    await register('LimingjieNN', join(clones, 'LimingjieNN'))
+    desktop = await register('LimingjieDesktop', join(clones, 'LimingjieDesktop'))
+  }
+  await settled()
   await button('退出').click()
-  await expect(button('方案 1 · 双栏光轨')).toHaveAttribute('aria-pressed', 'true')
-  const preview = page.locator('svg.impact-map')
-  await expect(preview.locator('.signal animateMotion')).toHaveCount(3)
-  await preview.evaluate(svg => { svg.pauseAnimations(); svg.setCurrentTime(0.55) })
-  await visible(page.locator('.hero-copy'), page.locator('.impact-story'), page.locator('.login-card'))
-  await shot('01-landing-hero-dark.png')
+  await expect(page.locator('.auth-stage .login-glass form')).toBeVisible()
+  await shot('01-landing-hero-dark.png', 'dark', { interact: exploreLanding })
+  if (onlyLanding) return finish()
 
   await page.getByLabel('用户名').fill('Student1')
   await page.getByLabel('密码').fill(password)
@@ -520,7 +560,7 @@ async function capture(browser, baseURL, data) {
   const oldIds = flow.locator('[data-revision="base"] .flow-card').filter({ hasText: 'updated_ids = list(doc_ids)' })
   const newIds = flow.locator('[data-revision="head"] .flow-card').filter({ hasText: 'updated_ids: List[int] = []' })
   await visible(oldIds, newIds)
-  await shot('08-flow-diff-compare.png', 'light', oldIds)
+  await shot('08-flow-diff-compare.png', 'light', { focus: oldIds })
 
   const singlePane = await page.addStyleTag({ content: '.flow-diff-canvas[data-mode="old_marked"] .flow-svg { height: 581px }' })
   await fitFlow('旧图标红')
@@ -616,10 +656,7 @@ async function capture(browser, baseURL, data) {
   await visible(page.getByRole('navigation', { name: '仓库视图' }))
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), '移动端横向溢出')
   await shot('12-mobile-responsive.png')
-  assert.equal(files.length, 12)
-  await page.close()
-  assert.deepEqual(errors, [])
-  console.log(`已保存 ${files.length} 张实机截图到 ${output}，pageerror 和 console error 均为 0`)
+  await finish()
 }
 
 async function main() {
@@ -644,7 +681,7 @@ async function main() {
     const playwright = require('@playwright/test')
     chromium = playwright.chromium
     expect = playwright.expect.configure({ timeout: 20_000 })
-    const data = prepareCopy(root)
+    const data = onlyLanding ? null : prepareCopy(root)
     server = startServer(root)
     const url = await server.ready()
     console.log(`临时后端 ${url}`)

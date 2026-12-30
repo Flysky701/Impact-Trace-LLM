@@ -475,7 +475,6 @@ onUnmounted(() => {
         </label>
         <button type="submit" :disabled="loading">{{ loading ? '登录中…' : '登录' }}</button>
       </form>
-      <p class="graph-hint">移动鼠标探索影响图谱 · 点击背景触发传播波纹</p>
     </section>
   </main>
 </template>
@@ -570,7 +569,7 @@ canvas {
   position: relative;
   box-sizing: border-box;
   width: min(392px, calc(100% - 32px));
-  padding: 32px 32px 24px;
+  padding: 32px;
   border-radius: 20px;
   background-color: var(--glass);
   background-image: linear-gradient(155deg, #ffffff09, transparent 42%);
@@ -634,7 +633,7 @@ h1 {
   line-height: 1.4;
   font-weight: 650;
 }
-.subtitle, .graph-hint {
+.subtitle {
   color: var(--quiet);
   margin: 6px 0 0;
   font-size: 13px;
@@ -693,12 +692,6 @@ button[type="submit"]:enabled:hover {
 }
 button[type="submit"]:enabled:active { transform: scale(0.99); }
 button:disabled { cursor: wait; opacity: 0.65; }
-.graph-hint {
-  margin-top: 23px;
-  text-align: center;
-  font-size: 11.5px;
-  text-wrap: balance;
-}
 .login-error {
   margin-top: 18px;
   padding: 6px 6px 6px 11px;
@@ -722,10 +715,9 @@ button:disabled { cursor: wait; opacity: 0.65; }
 }
 .login-error button:hover { background: color-mix(in srgb, var(--danger) 10%, transparent); }
 @media (max-width: 480px) {
-  .login-glass { padding: 26px 23px 21px; border-radius: 17px; }
+  .login-glass { padding: 26px 23px; border-radius: 17px; }
   h1 { font-size: 21px; }
   input { font-size: 16px; }
-  .graph-hint { font-size: 11px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .impact-landing, .impact-landing::before, .impact-landing * { transition: none; }

@@ -99,7 +99,7 @@ class Evidence:
         self.sides = [m["backend"], m["frontend"]]
         for side, expected in zip(("backend", "frontend"), (
                 (288, 18, 4089, 4313, 94.81, 1620, 1842, 87.95),
-                (156, 11, 2648, 2756, 96.08, 3415, 3926, 86.98))):
+                (154, 11, 2494, 2600, 95.92, 3174, 3671, 86.46))):
             z = m[side]
             values = [z["tests_passed"], z["test_files"]]
             require(z["passed"] and gate[side]["passed"] and z["tests_failed"] == 0, side)
@@ -114,11 +114,11 @@ class Evidence:
         self.passed, self.files = m["total_tests_passed"], m["total_test_files"]
         for field in ("tests_passed", "tests_failed", "test_files"):
             same(sum(side[field] for side in self.sides), m["total_"+field], field)
-        same((self.passed, self.files, m["total_tests_failed"]), (444, 29, 0), "测试汇总")
+        same((self.passed, self.files, m["total_tests_failed"]), (442, 29, 0), "测试汇总")
         self.bl, self.fl = (s["lines"]["pct"] for s in self.sides)
         self.bb, self.fb = (s["branches"]["pct"] for s in self.sides)
         self.gaps = [round(r-self.limit, 2) for r in (self.bl, self.fl)]
-        same(self.gaps, [19.81, 21.08], "门禁余量")
+        same(self.gaps, [19.81, 20.92], "门禁余量")
 
         repos = read(ASSETS/"demo-repos-stats.json")
         self.desktop, self.nn = a, n = repos["LimingjieDesktop"], repos["LimingjieNN"]
@@ -406,7 +406,8 @@ def pages(d):
     return [
         Page(PRODUCT, 20,
              "各位老师、同学，大家好。我平时维护一个 Kotlin 桌面应用和一个 Python 项目。改完一段代码，我常常得沿着调用关系往回翻。为了让这一步快一点，我做了 Impact-Trace-LLM。",
-             "指向首页左侧的更新函数，沿上方连线移到它的调用方。"),
+             "指向居中的毛玻璃登录卡，再指向纯黑背景上的星图。借图中的亮点和波纹说明代码知识图谱的两种交互。"
+             "移动鼠标会高亮依赖节点和连线，点击背景会触发影响传播波纹。"),
         Page("项目起因与课程目标", 34,
              f"左边是我平时维护的两个仓库。LimingjieDesktop 有 {d.dw} 万行 Kotlin 代码。"
              "从界面一路翻到数据库，中间会经过好几个模块。光看目录，很难把表之间的关系连起来。"
@@ -435,13 +436,15 @@ def pages(d):
              f"表中的五个演示账号统一使用密码 {PASSWORD}。准备好各角色独立的浏览器会话、两条仓库链接、已绑定版本的问答示例和案例 B 的 XML。",
              facts="仓库范围列只列两个自维护项目。TinyDB 案例单独授权，Teacher1 在开发副本中具有审阅签署权限。"),
         Page("现场演示①：登录首页与 GitHub 实时拉取双仓库（F1–F3）", 43,
-             "登录页左边可以先点一下调用关系，右边是账号入口。现在我用 Student1 登录。"
-             "接入仓库时，贴上 GitHub 链接，平台就会克隆代码。两个仓库都出现在左边，点名字就能切换。"
-             "我再打开新建分析，同步一下远端分支。这里执行的是 Git fetch，本地正在写的代码会留在原处。",
-             f"用 Student1 / {PASSWORD} 登录本地演示工作台。点左侧「接入仓库」，选「GitHub / Git 链接」，分别粘贴 LimingjieDesktop、LimingjieNN 的地址并点「确认接入」。"
-             "鼠标指向左栏两个仓库，切换后回到 LimingjieDesktop。在「合并请求」点「新建分析」，选 Pull Request，点「同步远端分支」。回到「架构拓扑」。",
-             30, f"Student1 / {PASSWORD} 登录 → 点「接入仓库」和「GitHub / Git 链接」→ 分别粘贴双仓地址并确认克隆\n"
-                 "指向左栏的 LimingjieDesktop 和 LimingjieNN → 切换双仓 → 在新建分析里点「同步远端分支」",
+             "我把代码知识图谱画成了纯黑背景上的星图。鼠标移到这里，附近的节点和连线就亮了。"
+             "再点一下背景，大家看波纹是怎么从一个节点传到下一个节点的。"
+             "现在我在中间这张毛玻璃卡片上用 Student1 登录。分别贴上两个 GitHub 链接，平台就会克隆代码。"
+             "点左栏的名字就能切换仓库。这里同步远端分支用的是 Git fetch，本地改动会保留。",
+             "在纯黑星图上用鼠标指向 upsert，等依赖节点和连线高亮后，点击背景展示影响传播波纹。"
+             f"在居中的毛玻璃登录卡上用 Student1 / {PASSWORD} 登录。点「接入仓库」，选「GitHub / Git 链接」，分别粘贴 LimingjieDesktop、LimingjieNN 的地址并点「确认接入」。"
+             "在左栏切换两个仓库，回到 LimingjieDesktop。在「合并请求」点「新建分析」，选 Pull Request，点「同步远端分支」。回到「架构拓扑」。",
+             30, f"鼠标指向依赖节点 → 点击星图背景看传播波纹 → 在居中的毛玻璃卡片上用 Student1 / {PASSWORD} 登录\n"
+                 "点「接入仓库」→ 分别粘贴两个 GitHub 链接并确认 → 在左栏切换仓库 → 在「新建分析」里点「同步远端分支」",
              "已接入的演示环境可用现有双仓展示切换和同步。克隆耗时随网络变化，讲解时可切到已准备好的同版本工作台。"),
         Page("现场演示②：10 万行项目分层拆解与数据库表关系（F4 & F7）", 38,
              f"现在看桌面端。全仓有 {a['l1_module_count']} 个一级模块，我双击「{d.hub_name}」，"
@@ -709,18 +712,17 @@ def add_slide(pres, no, page):
 
 
 def cover(s):
-    txt(s, .51, .56, 5.26, .40, "软件工程课程项目汇报", 15, CYAN, True)
-    txt(s, .47, 1.43, 5.44, .91, PRODUCT, 40, WHITE, True, name="标题")
-    txt(s, .51, 2.48, 5.27, 1.03, "基于 LLM 与代码知识图谱的\n软件变更影响与 Git 审阅平台", 21, SILVER, True, lead=1.53)
+    txt(s, .51, .85, 5.15, .40, "软件工程课程项目汇报", 15, CYAN, True)
+    txt(s, .47, 1.43, 5.36, .91, PRODUCT, 40, WHITE, True, name="标题")
+    txt(s, .51, 2.51, 5.25, 1.03, "基于 LLM 与代码知识图谱的\n软件变更影响与 Git 审阅平台", 21, SILVER, True, lead=1.53)
     for i, caption in enumerate(("Python + Kotlin 双语言", "L1-L3 分层与 ER 图谱",
                                  "双版 CFG 流程图对比", "五账号分级权限审阅")):
-        x, y = .50+(i%2)*2.63, 4.17+.67*(i//2)
-        plate(s, x, y, 2.50, .50, DARK, EDGE, .25)
-        txt(s, x+.04, y+.025, 2.42, .45, caption, 13.2, SKY if not i%2 else CYAN, True, "c")
-    framed(s, 1, 5.96, 1.26, 6.78, .085)
-    plate(s, .5, 6.24, W-1, .014, EDGE, None, 0)
-    txt(s, .52, 6.49, 5.28, .44, "Vue 3  +  FastAPI  +  SQLite  +  Docker", 15.2, WHITE, True)
-    txt(s, 6.03, 6.49, 6.76, .44, "LimingjieDesktop  /  LimingjieNN  /  TinyDB 案例 B", 14.4, SILVER, False, "r")
+        x, y = .51+(i%2)*2.64, 4.15+.55*(i//2)
+        txt(s, x, y, 2.48, .45, caption, 13.2, "#82BDFF", True)
+    framed(s, 1, 5.90, .90, 6.81, .06)
+    plate(s, .5, 6.08, W-1, .014, EDGE, None, 0)
+    txt(s, .51, 6.44, 5.28, .44, "Vue 3  +  FastAPI  +  SQLite  +  Docker", 15.2, SILVER)
+    txt(s, 6.03, 6.44, 6.80, .44, "LimingjieDesktop  /  LimingjieNN  /  TinyDB 案例 B", 14.4, SILVER, False, "r")
 
 
 def motivation(s, d):
@@ -858,7 +860,7 @@ def demos(s, no, page, d):
         framed(s, IMAGES[no][0], M, y, 7.90, .075)
     if no == 6:
         pair(s, no, [
-            ("纯黑与浅色双主题", "首页左侧预览影响链，右侧登录"),
+            ("纯黑星图与居中的毛玻璃登录卡", "悬停高亮依赖节点，点击背景看影响传播波纹"),
             ("用 GitHub 链接接入双仓", "粘贴链接并确认，平台自动克隆"),
             ("侧边栏切换仓库", "同步远端分支时保留本地工作区"),
         ])
